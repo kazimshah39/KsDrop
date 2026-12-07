@@ -1,0 +1,28 @@
+name: Bug report
+description: Report something that is not working in KsDrop.
+title: "Bug: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not include R2 credentials, private files, or links you do not want to make public. Report security issues through [private vulnerability reporting](https://github.com/kazimshah39/KsDrop/security/advisories/new).
+  - type: input
+    id: versions
+    attributes:
+      label: KsDrop and macOS versions
+      placeholder: "KsDrop 0.27.0, macOS 27.0"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the upload method if relevant (clipboard, Finder, or Share).
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true

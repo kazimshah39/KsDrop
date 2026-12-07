@@ -1,0 +1,106 @@
+name: KsDrop
+options:
+  bundleIdPrefix: com.ksdrop
+  deploymentTarget:
+    macOS: "27.0"
+  createIntermediateGroups: true
+  developmentLanguage: en
+
+# The app and its Share extension must have matching versions and slices.
+settings:
+  base:
+    MARKETING_VERSION: "0.27.0"
+    CURRENT_PROJECT_VERSION: "36"
+    ARCHS: arm64
+    ENABLE_APP_SANDBOX: YES
+    ENABLE_HARDENED_RUNTIME: YES
+    GENERATE_INFOPLIST_FILE: YES
+    SWIFT_VERSION: "6.0"
+
+packages:
+  Soto:
+    url: https://github.com/soto-project/soto.git
+    exactVersion: 7.9.0
+  KeyboardShortcuts:
+    url: https://github.com/sindresorhus/KeyboardShortcuts.git
+    # Includes the fix for recording shortcuts on macOS 26 and later.
+    exactVersion: 3.1.0
+
+targets:
+  KsDrop:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/KsDrop/App
+      - path: Sources/KsDrop/Upload
+      - path: Sources/KsDrop/Storage
+      - path: Sources/KsDrop/Assets.xcassets
+    dependencies:
+      - package: Soto
+        product: SotoS3
+      - package: KeyboardShortcuts
+      - target: KsDropShare
+    scheme:
+      testTargets:
+        - KsDropTests
+    info:
+      path: Sources/KsDrop/Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleDisplayName: $(PRODUCT_NAME)
+        NSServices:
+          - NSMenuItem:
+              default: Upload with KsDrop
+            NSMessage: uploadFiles
+            NSPortName: KsDrop
+            NSRequiredContext: {}
+            NSSendFileTypes:
+              - public.data
+              - public.folder
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ksdrop.mac
+        PRODUCT_NAME: KsDrop
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
+        INFOPLIST_KEY_LSUIElement: YES
+        INFOPLIST_KEY_NSHumanReadableCopyright: "© 2026 Mert Topuz"
+        CODE_SIGN_ENTITLEMENTS: Sources/KsDrop/KsDrop.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+
+  KsDropShare:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: Sources/KsDropShare
+      - path: Sources/KsDrop/Upload/FolderArchive.swift
+    info:
+      path: Sources/KsDropShare/Info.plist
+      properties:
+        CFBundleDisplayName: KsDrop
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              'SUBQUERY(extensionItems, $item, $item.attachments.@count == 1 AND SUBQUERY($item.attachments, $attachment, ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.file-url" OR ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.folder" OR ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.image" OR ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.movie").@count == 1).@count == 1 AND extensionItems.@count == 1'
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ksdrop.mac.share
+        PRODUCT_NAME: KsDropShare
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        CODE_SIGN_ENTITLEMENTS: Sources/KsDropShare/KsDropShare.entitlements
+
+  KsDropTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/KsDropTests
+    dependencies:
+      - target: KsDrop
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ksdrop.mac.tests
