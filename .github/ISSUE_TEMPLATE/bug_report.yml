@@ -10,7 +10,7 @@ body:
     id: versions
     attributes:
       label: KsDrop and macOS versions
-      placeholder: "KsDrop 0.27.0, macOS 27.0"
+      placeholder: "KsDrop 0.27.0, macOS 26.0"
     validations:
       required: true
   - type: textarea

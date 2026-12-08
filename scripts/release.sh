@@ -10,8 +10,8 @@ check_build() {
     "$app/Contents/PlugIns/KsDropShare.appex/Contents/MacOS/KsDropShare"; do
     arch="$(xcrun lipo -archs "$binary")" || return 1
     minimum="$(xcrun vtool -show-build "$binary" | awk '$1 == "minos" { print $2 }')" || return 1
-    if [[ "$arch" != arm64 || "$minimum" != 27.0 ]]; then
-      echo "Expected arm64 only and macOS 27.0 in $binary; found $arch and $minimum." >&2
+    if [[ "$arch" != arm64 || "$minimum" != 26.0 ]]; then
+      echo "Expected arm64 only and macOS 26.0 in $binary; found $arch and $minimum." >&2
       return 1
     fi
     echo "$binary: $arch, macOS $minimum"
@@ -29,8 +29,8 @@ fi
 
 SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
 SDK_MAJOR="${SDK_VERSION%%.*}"
-if ! [[ "$SDK_MAJOR" =~ ^[0-9]+$ ]] || (( SDK_MAJOR < 27 )); then
-  echo "A macOS 27 or later SDK (Xcode 27+) is required; found macOS SDK $SDK_VERSION." >&2
+if ! [[ "$SDK_MAJOR" =~ ^[0-9]+$ ]] || (( SDK_MAJOR < 26 )); then
+  echo "A macOS 26 or later SDK (Xcode 26+) is required; found macOS SDK $SDK_VERSION." >&2
   exit 1
 fi
 

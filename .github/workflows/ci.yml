@@ -11,8 +11,8 @@ permissions:
 
 jobs:
   build:
-    # GitHub-hosted Apple silicon image with macOS 27 and the macOS 27 SDK.
-    runs-on: xcode-27
+    # Test on the oldest supported macOS major version, on Apple silicon.
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -23,8 +23,8 @@ jobs:
           test "$(uname -m)" = arm64
           os="$(sw_vers -productVersion)"
           sdk="$(xcrun --sdk macosx --show-sdk-version)"
-          test "${os%%.*}" -ge 27
-          test "${sdk%%.*}" -ge 27
+          test "${os%%.*}" -eq 26
+          test "${sdk%%.*}" -ge 26
 
       - name: Install XcodeGen
         run: brew install xcodegen

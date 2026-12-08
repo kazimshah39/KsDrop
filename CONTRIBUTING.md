@@ -4,7 +4,7 @@ Please read our [Code of Conduct](CODE_OF_CONDUCT.md) before participating.
 
 ## Setup
 
-Use an Apple silicon Mac running macOS 27 or later, with Xcode 27 or later selected.
+Use an Apple silicon Mac running macOS 26 or later, with Xcode 26 or later selected.
 
 ```bash
 brew install xcodegen gitleaks pre-commit
@@ -26,7 +26,7 @@ for hardcoded secrets before each commit.
 - Never commit real credentials, certificates, or provisioning profiles,
   even in tests or fixtures - use obviously-fake placeholder values.
 - Run `xcodebuild test -project KsDrop.xcodeproj -scheme KsDrop -destination 'platform=macOS,arch=arm64' CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO` before opening a PR.
-- CI uses GitHub’s hosted [`xcode-27` runner](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md). It also checks that the app and Share extension binaries each contain only `arm64` and declare macOS 27.0 as their minimum.
+- CI uses GitHub’s hosted [Apple silicon `macos-26` runner](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md). It also checks that the app and Share extension binaries each contain only `arm64` and declare macOS 26.0 as their minimum.
 - Add a line under `[Unreleased]` in [CHANGELOG.md](CHANGELOG.md) for any
   user-facing change.
 
@@ -41,8 +41,6 @@ TEST_RUNNER_KSDROP_REQUIRE_LIVE_R2=1 \
   -only-testing:KsDropTests/UploadOnlyTests/testLiveR2SingleAndMultipartEndToEnd \
   CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO
 ```
-
-On a macOS 26 Apple silicon QA Mac, add `MACOSX_DEPLOYMENT_TARGET=26.0` to the test command. This is a local Debug override, not a change to the release requirement.
 
 The variable suffixes are `ACCOUNT`, `BUCKET`, `DOMAIN`, `ACCESS_KEY`, and `SECRET`. With the live gate enabled, missing inputs fail the test rather than skipping it. The test uploads two new objects and downloads both without credentials to check their bytes. Clean up the test objects or delete the disposable bucket when you’re done.
 

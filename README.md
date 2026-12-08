@@ -4,7 +4,7 @@
   <img src="Sources/KsDrop/Assets.xcassets/AppIcon.appiconset/icon_128x128@2x.png" alt="KsDrop logo: a mint K with a detached upper stroke on dark teal" width="120">
 </p>
 
-KsDrop is a macOS menu bar app that uploads a file to your Cloudflare R2 bucket and copies its public link to the clipboard. It requires **macOS 27 or later on Apple silicon**. Intel Macs are not supported.
+KsDrop is a macOS menu bar app that uploads a file to your Cloudflare R2 bucket and copies its public link to the clipboard. It requires **macOS 26 or later on Apple silicon**. Intel Macs are not supported.
 
 [![CI](https://github.com/kazimshah39/KsDrop/actions/workflows/ci.yml/badge.svg)](https://github.com/kazimshah39/KsDrop/actions/workflows/ci.yml)
 
@@ -34,7 +34,7 @@ The filename is visible in the link. Anyone with the link can download the file;
 
 ## Build and test
 
-Install Xcode 27 or later and [XcodeGen](https://github.com/yonaskolb/XcodeGen), then run on an Apple silicon Mac with macOS 27 or later:
+Install Xcode 26 or later and [XcodeGen](https://github.com/yonaskolb/XcodeGen), then run on an Apple silicon Mac with macOS 26 or later:
 
 ```bash
 brew install xcodegen
