@@ -1,0 +1,8 @@
+{
+  "name": "ksdrop-publisher",
+  "compatibility_date": "2026-12-10",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "ksdrop.domainagelookup.com", "custom_domain": true }],
+  "assets": { "directory": "./public" }
+}

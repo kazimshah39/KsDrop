@@ -4,12 +4,11 @@ import SwiftUI
 struct FileRequestsView: View {
     let uploads: UploadController
     @Bindable var requests: FileRequestController
-    @Environment(\.openURL) private var openURL
+    let openConnection: () -> Void
     @State private var title = ""
     @State private var duration: Int?
     @State private var megabytes: Int?
     @State private var showDefaults = false
-    @State private var certifiedConnection: R2Connection?
 
     var body: some View {
         ScrollView {
@@ -18,7 +17,7 @@ struct FileRequestsView: View {
                     if requests.available(for: connection) {
                         newRequest(connection)
                     } else {
-                        setup(connection)
+                        Button("Set Up File Requests…", action: openConnection).buttonStyle(.borderedProminent)
                     }
                     defaultsSection
                     if let message = requests.loadError ?? requests.error {
@@ -28,81 +27,11 @@ struct FileRequestsView: View {
                     }
                     recent(connection)
                 } else {
-                    Text("Connect Cloudflare R2 to create file requests.").foregroundStyle(.secondary)
+                    Button("Connect Cloudflare…", action: openConnection).buttonStyle(.borderedProminent)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(20)
-        }
-    }
-
-    private func setup(_ connection: R2Connection) -> some View {
-        let checks = requests.setupChecks(for: connection)
-        let bucketSettings = URL(string: "https://dash.cloudflare.com/\(connection.accountID)/r2/default/buckets/\(connection.bucket)/settings")!
-        return GroupBox("One-time setup") {
-            VStack(alignment: .leading, spacing: 12) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("1. Keep received files private").font(.headline).accessibilityAddTraits(.isHeader)
-                    Text("Block reads to /_ksdrop-incoming/ on every public route and turn off the bucket’s public r2.dev URL.")
-                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    HStack {
-                        Button("Copy Block Rule & Open Security Rules") {
-                            let host = URL(string: connection.domain)?.host ?? connection.domain
-                            copy("""
-                            (http.host eq "\(host)" and starts_with(http.request.uri.path, "/_ksdrop-incoming/"))
-                            """)
-                            openURL(URL(string: "https://dash.cloudflare.com/?to=/:account/:zone/security/security-rules")!)
-                        }
-                        Link("Block Rule Guide", destination: URL(string: "https://developers.cloudflare.com/waf/custom-rules/create-dashboard/")!)
-                    }
-                    Text("Use the Block action. Repeat for other public domains.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Toggle("I’ve blocked public reads on all routes and turned off r2.dev", isOn: Binding(
-                        get: { certifiedConnection == connection },
-                        set: { certifiedConnection = $0 ? connection : nil }
-                    ))
-                    .disabled(requests.verifying)
-                    setupStatus(checks?.privacy, success: "Configured public domain blocks reads.")
-                }
-                Divider()
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("2. Allow browser uploads").font(.headline).accessibilityAddTraits(.isHeader)
-                    Text("Add the copied rule under CORS Policy. Keep any existing rules.")
-                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Button("Copy Rule & Open Bucket Settings") {
-                        copy(Self.corsRule)
-                        openURL(bucketSettings)
-                    }
-                    setupStatus(checks?.browserUploads, success: "R2 allows uploads from the request page.")
-                }
-                HStack {
-                    Spacer()
-                    Button(requests.verifying ? "Checking…" : "Check Setup") {
-                        let confirmedPrivacy = certifiedConnection == connection
-                        Task { await requests.verify(connection, confirmedPrivacy: confirmedPrivacy) }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(certifiedConnection != connection || requests.verifying || uploads.isConnecting)
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private func copy(_ text: String) {
-        let board = NSPasteboard.general
-        board.clearContents()
-        board.setString(text, forType: .string)
-    }
-
-    @ViewBuilder private func setupStatus(_ check: FileRequestSetupChecks.Check?, success: String) -> some View {
-        switch check {
-        case .passed:
-            Label(success, systemImage: "checkmark.circle").font(.caption).foregroundStyle(.secondary)
-        case .needsAttention(let message):
-            Label(message, systemImage: "exclamationmark.circle").font(.caption).foregroundStyle(.red)
-                .fixedSize(horizontal: false, vertical: true)
-        case nil:
-            EmptyView()
         }
     }
 
@@ -142,10 +71,7 @@ struct FileRequestsView: View {
                     Spacer()
                 }
                 if requests.available(for: uploads.connection) {
-                    Button("Recheck Cloudflare Setup…") {
-                        certifiedConnection = nil
-                        requests.resetProtection()
-                    }.buttonStyle(.link)
+                    Button("Manage Cloudflare Setup…", action: openConnection).buttonStyle(.link)
                 }
             }.padding(.top, 6)
         }
@@ -206,15 +132,4 @@ struct FileRequestsView: View {
         .fixedSize()
         .help("Checked by the upload page and before download, not enforced by R2.")
     }
-
-    private static let corsRule = """
-    [
-      {
-        "AllowedOrigins": ["\(FileRequestController.pageOrigin)"],
-        "AllowedMethods": ["PUT"],
-        "AllowedHeaders": ["content-type", "if-none-match", "content-disposition"],
-        "MaxAgeSeconds": 3600
-      }
-    ]
-    """
 }

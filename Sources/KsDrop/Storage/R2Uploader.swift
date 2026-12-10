@@ -344,7 +344,7 @@ final class R2Uploader: UploadStorage {
                               date: Date(timeIntervalSince1970: Double(request.created)))
     }
 
-    func verifyFileRequests(origin: String) async throws -> FileRequestSetupChecks {
+    func verifyFileRequests(origin: String, additionalPublicHosts: [String] = []) async throws -> FileRequestSetupChecks {
         let probe = try FileRequest(title: "", duration: 900, megabytes: 10)
         let marker = Data([0x4b])
         // Use the actual signed PUT to prove the signing contract and target key work.
@@ -367,7 +367,7 @@ final class R2Uploader: UploadStorage {
         }
 
         // These checks are independent. A missing rule must not hide a result for the other step.
-        async let privacy = checkRequestPrivacy(key: probe.key)
+        async let privacy = checkRequestPrivacy(key: probe.key, additionalPublicHosts: additionalPublicHosts)
         async let browser = checkBrowserUploads(url: signed, origin: origin)
         let checks = await FileRequestSetupChecks(privacy: privacy, browserUploads: browser)
         do { try await removeProbe(probe.key) }
@@ -376,21 +376,28 @@ final class R2Uploader: UploadStorage {
         return checks
     }
 
-    private func checkRequestPrivacy(key: String) async -> FileRequestSetupChecks.Check {
-        do {
-            var request = URLRequest(url: try connection.publicURL(for: key))
-            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-            let (_, response) = try await session.bytes(for: request)
-            let status = (response as? HTTPURLResponse)?.statusCode
-            if status == 403 { return .passed }
-            if let status, (200..<300).contains(status) {
-                return .needsAttention("This domain can read received files. Block /_ksdrop-incoming/ in Security rules.")
+    private func checkRequestPrivacy(key: String, additionalPublicHosts: [String]) async -> FileRequestSetupChecks.Check {
+        let hosts = Set(additionalPublicHosts + [URL(string: connection.domain)?.host].compactMap { $0 })
+        guard !hosts.isEmpty else { return .needsAttention("The bucket has no public domain to check.") }
+        for host in hosts.sorted() {
+            do {
+                let domain = try R2Connection(accountID: connection.accountID, bucket: connection.bucket,
+                                              domain: host, accessKeyID: connection.accessKeyID)
+                var request = URLRequest(url: try domain.publicURL(for: key))
+                request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+                let (_, response) = try await session.bytes(for: request)
+                let status = (response as? HTTPURLResponse)?.statusCode
+                if status == 403 { continue }
+                if let status, (200..<300).contains(status) {
+                    return .needsAttention("\(host) still allows public downloads of received files.")
+                }
+                let code = status.map { " (HTTP \($0))" } ?? ""
+                return .needsAttention("\(host) didn’t confirm that public downloads are blocked\(code).")
+            } catch {
+                return .needsAttention("Couldn’t reach \(host) to check that received files are private.")
             }
-            let code = status.map { " (HTTP \($0))" } ?? ""
-            return .needsAttention("The public domain didn’t return the expected 403\(code). Check the block rule and the domain.")
-        } catch {
-            return .needsAttention("Couldn’t reach the public domain. Check the address and try again.")
         }
+        return .passed
     }
 
     private func checkBrowserUploads(url: URL, origin: String) async -> FileRequestSetupChecks.Check {
@@ -406,7 +413,7 @@ final class R2Uploader: UploadStorage {
                   http.value(forHTTPHeaderField: "Access-Control-Allow-Origin") == origin,
                   Self.headerList(http, "Access-Control-Allow-Methods").contains("put"),
                   Set(headers).isSubset(of: Self.headerList(http, "Access-Control-Allow-Headers")) else {
-                return .needsAttention("R2 didn’t allow the browser upload. Add the copied rule under CORS Policy, then check again.")
+                return .needsAttention("R2 didn’t allow browser uploads from the request page. Try Cloudflare setup again.")
             }
             return .passed
         } catch {

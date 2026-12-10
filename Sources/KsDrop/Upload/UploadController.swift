@@ -245,33 +245,27 @@ final class SelectedItem: Sendable {
         return try await history.page(before: offset, limit: limit, matching: query)
     }
 
-    func connect(accountID: String, bucket: String, domain: String, accessKeyID: String, secretAccessKey: String) async {
-        guard !isBusy, !isShuttingDown else { return }
+    func beginConnectionSetup() throws {
+        guard !isBusy, !isShuttingDown else { throw SetupIssue("Wait for the current upload to finish, then connect again.") }
         setupError = nil
         isConnecting = true
-        defer { isConnecting = false }
-        do {
-            let config = try R2Connection(accountID: accountID, bucket: bucket, domain: domain, accessKeyID: accessKeyID)
-            let secret = secretAccessKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !secret.isEmpty else { throw SetupIssue("Enter the R2 secret access key.") }
-            let saved = SavedR2Connection(connection: config, secret: secret)
-            let provider = makeStorage(saved)
-            try await provider.verifyConnection()
-            try Task.checkCancellation()
-            try save(saved)
-            connection = config
-            storage = provider
-            // Never retry a file submitted for the old bucket in the new bucket.
+    }
+
+    func endConnectionSetup() { isConnecting = false }
+
+    func installConnection(_ saved: SavedR2Connection) throws {
+        guard isConnecting, !isShuttingDown else { throw CancellationError() }
+        try save(saved)
+        let changed = connection?.accountID != saved.connection.accountID || connection?.bucket != saved.connection.bucket
+        connection = saved.connection
+        storage = makeStorage(saved)
+        // Never retry a file submitted for the old bucket in the new bucket.
+        if changed {
             failures.forEach { $0.file?.remove() }
             failures.removeAll()
-            inputIssue = nil
-            markFailuresSeen()
-        } catch is CancellationError {
-            return
-        } catch {
-            setupError = error.localizedDescription
-            announceFailure()
         }
+        inputIssue = nil
+        markFailuresSeen()
     }
 
     func submit(files: [URL]) {

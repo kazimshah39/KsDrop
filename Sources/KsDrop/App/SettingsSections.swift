@@ -68,58 +68,65 @@ struct LaunchAtLoginSwitch: NSViewRepresentable {
     }
 }
 
-@MainActor @Observable
-final class ConnectionDraft {
-    var accountID: String
-    var bucket: String
-    var domain: String
-    var accessKeyID: String
-    var secretAccessKey = ""
-
-    init(connection: R2Connection?) {
-        accountID = connection?.accountID ?? ""
-        bucket = connection?.bucket ?? ""
-        domain = connection?.domain ?? ""
-        accessKeyID = connection?.accessKeyID ?? ""
-    }
-}
-
 @MainActor
 struct ConnectionSettings: View {
     let controller: UploadController
-    @Bindable var draft: ConnectionDraft
+    let flow: CloudflareConnectionFlow
+    @State private var domainID: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let connection = controller.connection {
                 Label("Connected to \(connection.bucket)", systemImage: "checkmark.circle")
-                    .foregroundStyle(.secondary)
+                Text(connection.domain).font(.callout).foregroundStyle(.secondary)
             }
-            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
-                GridRow { Text("Account ID"); TextField("Account ID", text: $draft.accountID).labelsHidden() }
-                GridRow { Text("Bucket"); TextField("Bucket", text: $draft.bucket).labelsHidden() }
-                GridRow { Text("Public domain"); TextField("files.example.com", text: $draft.domain).labelsHidden().accessibilityLabel("Public domain") }
-                GridRow { Text("Access key ID"); TextField("Access key ID", text: $draft.accessKeyID).labelsHidden() }
-                GridRow { Text("Secret access key"); SecureField("Secret access key", text: $draft.secretAccessKey).labelsHidden() }
+            if let message = flow.message {
+                ProgressView(message).controlSize(.small)
+            } else if !flow.accounts.isEmpty {
+                choices("Choose an account", items: flow.accounts, label: \.name, action: flow.choose)
+            } else if !flow.buckets.isEmpty {
+                choices("Choose a bucket", items: flow.buckets, label: \.name, action: flow.choose)
+            } else if !flow.domains.isEmpty {
+                domainChoices
+            } else {
+                Text("Sign in to Cloudflare to connect your bucket and set up File Requests.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Button(controller.connection == nil ? "Connect Cloudflare" : "Manage Cloudflare Setup") { flow.start() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(controller.isBusy)
             }
-            .disabled(controller.isConnecting)
-            if let error = controller.setupError {
-                Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            if flow.busy || flow.choosing { Button("Cancel") { flow.cancel() } }
+            if let error = flow.error ?? controller.setupError {
+                Label(error, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Button(controller.isConnecting ? "Connecting…" : "Connect") { connect() }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(controller.isBusy || draft.secretAccessKey.isEmpty)
-                .frame(maxWidth: .infinity, alignment: .trailing)
-        }
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func connect() {
-        let values = (draft.accountID, draft.bucket, draft.domain, draft.accessKeyID, draft.secretAccessKey)
-        Task { [controller, weak draft] in
-            await controller.connect(accountID: values.0, bucket: values.1, domain: values.2,
-                                     accessKeyID: values.3, secretAccessKey: values.4)
-            if controller.setupError == nil, controller.connection != nil { draft?.secretAccessKey = "" }
+    private func choices<Item: Identifiable>(_ title: String, items: [Item], label: KeyPath<Item, String>, action: @escaping (Item) -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+            ForEach(items) { item in Button(item[keyPath: label]) { action(item) } }
+        }.disabled(controller.isBusy)
+    }
+
+    private var domainChoices: some View {
+        let domain = flow.domains.first(where: { $0.id == domainID }) ?? flow.domains.first
+        return VStack(alignment: .leading, spacing: 8) {
+            if flow.domains.count > 1 {
+                Picker("Public domain", selection: Binding(get: { domain?.id }, set: { domainID = $0 })) {
+                    ForEach(flow.domains) { Text($0.domain).tag(Optional($0.id)) }
+                }
+            } else if let domain { Text(domain.domain) }
+            Text("Use a bucket that no public Worker or other gateway serves. KsDrop can protect only the domains connected directly to R2.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if flow.needsDevelopmentURLApproval {
+                Text("Turning off the public r2.dev address will stop links that use it. Your custom domains will stay on.")
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
+            Button(flow.needsDevelopmentURLApproval ? "Turn Off r2.dev & Connect" : "Connect Bucket") {
+                if let domain { flow.choose(domain, allowDisableDevelopmentURL: flow.needsDevelopmentURLApproval) }
+            }.buttonStyle(.borderedProminent).disabled(domain == nil || controller.isBusy)
         }
     }
 }

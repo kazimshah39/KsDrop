@@ -29,7 +29,8 @@ final class WorkspaceWindow: NSObject, NSWindowDelegate {
     private static let sizeKey = "workspaceContentSize"
     let navigation = Navigation()
     private let controller: UploadController
-    private let requests: FileRequestController?
+    private let requests: FileRequestController
+    private lazy var cloudflare = CloudflareConnectionFlow(uploads: controller, requests: requests)
     private let defaults: UserDefaults
     private let visibleFrame: (NSWindow) -> NSRect?
     private let setActivationPolicy: (NSApplication.ActivationPolicy) -> Void
@@ -40,7 +41,7 @@ final class WorkspaceWindow: NSObject, NSWindowDelegate {
          visibleFrame: @escaping (NSWindow) -> NSRect? = { ($0.screen ?? NSScreen.main)?.visibleFrame },
          setActivationPolicy: @escaping (NSApplication.ActivationPolicy) -> Void = { _ = NSApp.setActivationPolicy($0) }) {
         self.controller = controller
-        self.requests = requests
+        self.requests = requests ?? FileRequestController(defaults: defaults)
         self.defaults = defaults
         self.visibleFrame = visibleFrame
         self.setActivationPolicy = setActivationPolicy
@@ -51,7 +52,7 @@ final class WorkspaceWindow: NSObject, NSWindowDelegate {
         let window = window ?? makeWindow()
         if window.contentViewController == nil {
             let frame = window.frame
-            let host = NSHostingController(rootView: WorkspaceView(controller: controller, requests: requests ?? FileRequestController(defaults: defaults), navigation: navigation))
+            let host = NSHostingController(rootView: WorkspaceView(controller: controller, requests: requests, navigation: navigation, cloudflare: cloudflare))
             host.sizingOptions = []
             window.contentViewController = host
             // Installing the hosting controller can reset the AppKit frame.
@@ -69,6 +70,11 @@ final class WorkspaceWindow: NSObject, NSWindowDelegate {
         bringForwardIfPresented()
     }
 
+    func connectCloudflare() {
+        show(.connection)
+        cloudflare.start()
+    }
+
     func bringForwardIfPresented() {
         guard isPresented, let window else { return }
         if window.isMiniaturized { window.deminiaturize(nil) }
@@ -82,7 +88,8 @@ final class WorkspaceWindow: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         rememberContentSize()
-        // Release History work and any unsaved credential input on close.
+        cloudflare.cancel()
+        // Release History work on close.
         window?.contentViewController = nil
         if isPresented {
             isPresented = false
@@ -137,14 +144,7 @@ private struct WorkspaceView: View {
     let controller: UploadController
     let requests: FileRequestController
     let navigation: WorkspaceWindow.Navigation
-    @State private var draft: ConnectionDraft
-
-    init(controller: UploadController, requests: FileRequestController, navigation: WorkspaceWindow.Navigation) {
-        self.controller = controller
-        self.requests = requests
-        self.navigation = navigation
-        _draft = State(initialValue: ConnectionDraft(connection: controller.connection))
-    }
+    let cloudflare: CloudflareConnectionFlow
 
     var body: some View {
         // Keep navigation visible at every window size, without a sidebar toggle.
@@ -167,9 +167,12 @@ private struct WorkspaceView: View {
                 case .history:
                     HistoryView(controller: controller)
                 case .requests:
-                    FileRequestsView(uploads: controller, requests: requests)
+                    FileRequestsView(uploads: controller, requests: requests) {
+                        navigation.section = .connection
+                        cloudflare.start()
+                    }
                 case .connection:
-                    ScrollView { ConnectionSettings(controller: controller, draft: draft).padding(20) }
+                    ScrollView { ConnectionSettings(controller: controller, flow: cloudflare).padding(20) }
                 case .general:
                     ScrollView { GeneralSettings().padding(20) }
                 }

@@ -677,18 +677,18 @@ final class UploadOnlyTests: XCTestCase {
         XCTAssertEqual(received, [Data([1]), bytes])
     }
 
-    @MainActor func testSetupPersistsOnlyAfterConnectionPasses() async throws {
+    @MainActor func testConnectionCanOnlyBeSavedDuringSetup() throws {
         let config = try config()
-        let storage = FakeStorage(url: link, failConnection: true)
+        let storage = FakeStorage(url: link)
+        let saved = SavedR2Connection(connection: config, secret: "test")
         var saves: [R2Connection] = []
         let model = UploadController(load: { nil }, save: { saves.append($0.connection) }, makeStorage: { _ in storage }, copy: { _ in })
-        await model.connect(accountID: config.accountID, bucket: config.bucket, domain: config.domain, accessKeyID: config.accessKeyID, secretAccessKey: "test")
-        XCTAssertEqual(model.setupError, "Test connection failure.")
-        XCTAssertNil(model.connection)
+        XCTAssertThrowsError(try model.installConnection(saved))
         XCTAssertTrue(saves.isEmpty)
-        await storage.allowConnection()
-        await model.connect(accountID: config.accountID, bucket: config.bucket, domain: config.domain, accessKeyID: config.accessKeyID, secretAccessKey: "test")
-        XCTAssertNil(model.setupError)
+        try model.beginConnectionSetup()
+        defer { model.endConnectionSetup() }
+        XCTAssertThrowsError(try model.beginConnectionSetup())
+        try model.installConnection(saved)
         XCTAssertEqual(model.connection, config)
         XCTAssertEqual(saves, [config])
     }

@@ -49,33 +49,6 @@ final class FileRequestTests: XCTestCase {
         XCTAssertLessThanOrEqual(FileRequest.filename(from: "attachment; filename*=UTF-8''\(repeated)").utf8.count, 240)
     }
 
-    @MainActor func testSetupRequiresConfirmationAndBothChecksBeforeEnablingRequests() async throws {
-        let suite = "KsDropTests-\(UUID())"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let journal = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        let saved = try SavedR2Connection(connection: connection(), secret: "fictional-test-secret")
-        let first = FileRequestSetupChecks(privacy: .passed, browserUploads: .needsAttention("Missing rule"))
-        var next = first
-        var calls = 0
-        let model = FileRequestController(defaults: defaults, journalURL: journal, loadConnection: { saved }, checkSetup: { _ in
-            calls += 1
-            return next
-        })
-        await model.verify(saved.connection, confirmedPrivacy: false)
-        XCTAssertEqual(calls, 0)
-        await model.verify(saved.connection, confirmedPrivacy: true)
-        XCTAssertEqual(model.setupChecks(for: saved.connection), first)
-        XCTAssertNil(model.setupChecks(for: try connection(key: "other-key")))
-        XCTAssertFalse(model.available(for: saved.connection))
-        XCTAssertNil(defaults.data(forKey: FileRequestController.protectionKey))
-
-        next = FileRequestSetupChecks(privacy: .passed, browserUploads: .passed)
-        await model.verify(saved.connection, confirmedPrivacy: true)
-        XCTAssertTrue(model.available(for: saved.connection))
-        XCTAssertNotNil(defaults.data(forKey: FileRequestController.protectionKey))
-    }
-
     @MainActor func testRequestCreationRequiresProtectionAndDoesNotStoreTheSignedLink() throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -88,7 +61,7 @@ final class FileRequestTests: XCTestCase {
         var model = FileRequestController(defaults: defaults, journalURL: journal, loadConnection: { saved }, copy: { copies.append($0) })
         XCTAssertThrowsError(try model.create(using: saved.connection))
         XCTAssertTrue(copies.isEmpty)
-        defaults.set(try JSONEncoder().encode(saved.connection), forKey: FileRequestController.protectionKey)
+        model.recordAutomaticSetup(saved.connection, encoded: try JSONEncoder().encode(saved.connection))
         model = FileRequestController(defaults: defaults, journalURL: journal, loadConnection: { saved }, copy: { copies.append($0) })
         model.duration = 86_400
         try model.create(using: saved.connection, title: "For the sender", duration: 900)

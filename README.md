@@ -14,8 +14,8 @@ Download the signed DMG from [GitHub Releases](https://github.com/kazimshah39/Ks
 
 ## Set up and upload
 
-1. In Cloudflare, [connect a public custom domain](https://developers.cloudflare.com/r2/buckets/public-buckets/#connect-a-bucket-to-a-custom-domain) to your R2 bucket. [Create an R2 API token](https://developers.cloudflare.com/r2/api/tokens/) with **Object Read & Write** access scoped to that bucket.
-2. Open the KsDrop menu and choose **Connect R2…**. In the KsDrop window’s **Cloudflare R2** section, enter your Cloudflare account ID, bucket name, public custom domain, and R2 access keys. KsDrop checks that it can upload a temporary test object and read it through the domain before saving the connection.
+1. Have an R2 bucket with an [active public custom domain](https://developers.cloudflare.com/r2/buckets/public-buckets/#connect-a-bucket-to-a-custom-domain) in Cloudflare.
+2. Open the KsDrop menu and choose **Connect Cloudflare…**. Sign in, approve the requested permissions (including **Account API Tokens Write**), and select your bucket and domain. KsDrop creates an upload key for that bucket, checks the public link, and sets up File Requests. There are no keys or rules to paste.
 3. Copy a file, folder, or image, then press **⌘U** or click **Paste and upload** in the KsDrop menu. You can also use Finder’s **Upload with KsDrop** service or **Share → KsDrop** in apps that offer it. Both menu actions upload directly, without another confirmation or opening the KsDrop pop-up.
 
 A folder becomes one ZIP and one public link, such as `https://files.example.com/Client-Photos-m7Q3pT8x.zip`. KsDrop keeps the visible folder structure, including empty subfolders, and skips hidden items, aliases, and symlinks. It leaves the original folder untouched. For a clipboard or Finder upload, you can cancel from the menu while KsDrop is creating the ZIP.
@@ -34,12 +34,9 @@ The filename is visible in the link. Anyone with the link can download the file;
 
 ## File Requests
 
-Open **File Requests** in the KsDrop window and verify setup once. Then **Copy File Request Link** in the menu bar uses your saved defaults (one file, one hour, 25 MB). Use **New request** to change the expiry, size limit, or optional title for one link. For an agent or script, choose **Copy Upload Command** on the request and replace the example file path. The page and command use the same upload slot.
+**Copy File Request Link** in the menu bar uses your saved defaults (one file, one hour, 25 MB). In **File Requests**, use **New request** to change the expiry, size limit, or optional title for one link. For an agent or script, choose **Copy Upload Command** and replace the example file path. The page and command use the same upload slot.
 
-### One-time Cloudflare setup
-
-1. Use **Copy Block Rule & Open Security Rules** to copy a rule for your connected public domain. In Cloudflare, create a [custom rule](https://developers.cloudflare.com/waf/custom-rules/) using that expression and the **Block** action. Protect `/_ksdrop-incoming/` on **every** public route and turn off the bucket’s **Public Development URL** (`r2.dev`). KsDrop can only test the connected public domain. Normal published files stay public.
-2. Click **Copy Rule & Open Bucket Settings**. In **CORS Policy**, add the copied rule without removing existing rules. It lets the [request page](https://ksdrop-request.kazimshah39.workers.dev/) send files directly to R2. Back in KsDrop, confirm the privacy step and click **Check Setup**. If a check fails, KsDrop shows which step to fix. After changing Cloudflare access rules, choose **Recheck Cloudflare Setup…** under **Defaults for the menu-bar shortcut**.
+KsDrop blocks access to `/_ksdrop-incoming/` on the bucket’s attached public domains and adds a CORS rule for the [request page](https://ksdrop-request.kazimshah39.workers.dev/). Normal uploads stay public. If `r2.dev` is on, KsDrop asks before turning it off because existing links that use it will stop working. Do not use a bucket that a public Worker or another gateway serves independently. After changing bucket access or domains, run **Manage Cloudflare Setup** before issuing more links.
 
 The page is not stored in your bucket. The sender uploads straight to R2 and doesn't need an account or your credentials. **Refresh Status** checks the specific upload; **Download** saves it locally without making it public. Share links only with intended senders: the upload URL stays valid until expiry, and deleting the received object early can reopen the slot. The size setting is enforced by the page and by KsDrop before download, not by R2 on arrival. R2’s existing deletion rules still apply to received files, so download anything you need before it’s removed.
 

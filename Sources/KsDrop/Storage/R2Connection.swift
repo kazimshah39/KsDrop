@@ -72,6 +72,13 @@ struct SetupIssue: LocalizedError {
 struct SavedR2Connection: Codable, Sendable {
     let connection: R2Connection
     let secret: String
+    let provisionedByKsDrop: Bool?
+
+    init(connection: R2Connection, secret: String, provisionedByKsDrop: Bool? = nil) {
+        self.connection = connection
+        self.secret = secret
+        self.provisionedByKsDrop = provisionedByKsDrop
+    }
 }
 
 enum R2Keychain {

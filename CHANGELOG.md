@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Add browser sign-in for Cloudflare R2 and automatic bucket credential and File Requests setup in OAuth-configured builds.
+
 - Create a one-file request link from the menu bar, or customize it in File Requests. Guests can use a web page or a curl command, and the page is hosted separately from R2.
 - File Requests setup now links to the right Cloudflare settings, copies the rules, and checks privacy and browser uploads separately.
 - **Share → KsDrop** and Finder’s **Upload with KsDrop** now start or queue the upload without a second confirmation. Finder shares keep the original file or folder name.

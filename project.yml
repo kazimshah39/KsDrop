@@ -16,6 +16,10 @@ settings:
     ENABLE_HARDENED_RUNTIME: YES
     GENERATE_INFOPLIST_FILE: YES
     SWIFT_VERSION: "6.0"
+    # Public Cloudflare OAuth metadata. Native PKCE uses no client secret.
+    KSDROP_CLOUDFLARE_CLIENT_ID: a0edbf7cd215ca5a5631a2afc31d612c
+    KSDROP_CLOUDFLARE_REDIRECT_URI: ksdrop-cloudflare://callback
+    KSDROP_CLOUDFLARE_SCOPES: account-api-tokens.write workers-r2.write workers-r2-bucket-item.write zone-waf.write zone.read
 
 packages:
   Soto:
@@ -49,6 +53,9 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleDisplayName: $(PRODUCT_NAME)
+        CloudflareOAuthClientID: $(KSDROP_CLOUDFLARE_CLIENT_ID)
+        CloudflareOAuthRedirectURI: $(KSDROP_CLOUDFLARE_REDIRECT_URI)
+        CloudflareOAuthScopes: $(KSDROP_CLOUDFLARE_SCOPES)
         NSServices:
           - NSMenuItem:
               default: Upload with KsDrop

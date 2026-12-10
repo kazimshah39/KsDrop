@@ -50,7 +50,11 @@ final class KsDropAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegat
             controller: controller,
             uploadClipboard: { [weak self] in self?.uploadClipboard() },
             openWorkspace: { [weak self] section in self?.showWorkspace(section) },
-            copyFileRequest: { [weak self] in self?.copyFileRequest() }
+            copyFileRequest: { [weak self] in self?.copyFileRequest() },
+            connectCloudflare: { [weak self] in
+                self?.popover.performClose(nil)
+                self?.workspaceWindow.connectCloudflare()
+            }
         ))
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()

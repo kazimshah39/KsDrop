@@ -5,7 +5,7 @@ import Observation
 final class FileRequestController {
     static let pageOrigin = "https://ksdrop-request.kazimshah39.workers.dev"
     static let page = URL(string: pageOrigin + "/")!
-    static let protectionKey = "fileRequestProtection"
+    static let protectionKey = "fileRequestAutomaticSetup"
 
     enum Status: Equatable {
         case waiting, expired, unavailable, tooLarge, received(ReceivedRequestFile)
@@ -24,11 +24,8 @@ final class FileRequestController {
     @ObservationIgnored private let journalURL: URL
     @ObservationIgnored private let loadConnection: () throws -> SavedR2Connection?
     @ObservationIgnored private let copy: (String) -> Void
-    @ObservationIgnored private let checkSetup: (SavedR2Connection) async throws -> FileRequestSetupChecks
     private var journal = FileRequestJournal()
     private var protectedConnection: R2Connection?
-    private var setupResult: (connection: R2Connection, checks: FileRequestSetupChecks)?
-    private(set) var verifying = false
     private(set) var working: UUID?
     private(set) var error: String?
     private(set) var loadError: String?
@@ -39,9 +36,6 @@ final class FileRequestController {
 
     init(defaults: UserDefaults = .standard, journalURL: URL = FileRequestJournal.file,
          loadConnection: @escaping () throws -> SavedR2Connection? = R2Keychain.load,
-         checkSetup: @escaping (SavedR2Connection) async throws -> FileRequestSetupChecks = {
-             try await R2Uploader($0).verifyFileRequests(origin: FileRequestController.pageOrigin)
-         },
          copy: @escaping (String) -> Void = { value in
              let board = NSPasteboard.general
              board.clearContents()
@@ -50,7 +44,6 @@ final class FileRequestController {
         self.defaults = defaults
         self.journalURL = journalURL
         self.loadConnection = loadConnection
-        self.checkSetup = checkSetup
         self.copy = copy
         if let data = defaults.data(forKey: Self.protectionKey) {
             protectedConnection = try? JSONDecoder().decode(R2Connection.self, from: data)
@@ -71,37 +64,22 @@ final class FileRequestController {
         journal.entries.filter { $0.matches(connection) }
     }
 
-    func setupChecks(for connection: R2Connection) -> FileRequestSetupChecks? {
-        setupResult?.connection == connection ? setupResult?.checks : nil
-    }
-
-    func resetProtection() {
+    func clearSetup() {
         protectedConnection = nil
-        setupResult = nil
         defaults.removeObject(forKey: Self.protectionKey)
         copyFeedback = nil
         error = nil
     }
 
-    func verify(_ connection: R2Connection, confirmedPrivacy: Bool) async {
-        guard confirmedPrivacy, !verifying else { return }
-        verifying = true
-        resetProtection()
-        defer { verifying = false }
-        do {
-            let saved = try savedConnection(connection)
-            let checks = try await checkSetup(saved)
-            try Task.checkCancellation()
-            _ = try savedConnection(connection)
-            setupResult = (connection, checks)
-            guard checks.passed else { return }
-            defaults.set(try JSONEncoder().encode(connection), forKey: Self.protectionKey)
-            protectedConnection = connection
-        } catch { show(error) }
+    func recordAutomaticSetup(_ connection: R2Connection, encoded: Data) {
+        defaults.set(encoded, forKey: Self.protectionKey)
+        protectedConnection = connection
+        copyFeedback = nil
+        error = nil
     }
 
     func create(using connection: R2Connection, title: String = "", duration: Int? = nil, megabytes: Int? = nil) throws {
-        guard available(for: connection) else { throw SetupIssue("Verify File Requests setup first.") }
+        guard available(for: connection) else { throw SetupIssue("Run Cloudflare setup to enable File Requests.") }
         let request = try FileRequest(title: title, duration: duration ?? self.duration, megabytes: megabytes ?? self.megabytes)
         let saved = try savedConnection(connection)
         let upload = try R2Uploader.signFileRequest(request, using: saved)

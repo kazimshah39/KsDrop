@@ -8,6 +8,7 @@ struct UploadPanel: View {
 
     let openWorkspace: (WorkspaceWindow.Section) -> Void
     var copyFileRequest: () -> Void = {}
+    var connectCloudflare: () -> Void = {}
     @State private var requestCopied = false
     @State private var requestFeedbackTask: Task<Void, Never>?
     @State private var copiedUploadID: UUID?
@@ -17,7 +18,7 @@ struct UploadPanel: View {
         VStack(alignment: .leading, spacing: 8) {
             header.padding(.horizontal, 12)
             if controller.connection == nil {
-                Button("Connect R2…") { openWorkspace(.connection) }
+                Button("Connect Cloudflare…", action: connectCloudflare)
                     .buttonStyle(.borderedProminent).controlSize(.large)
                     .padding(.horizontal, 12)
             } else {
