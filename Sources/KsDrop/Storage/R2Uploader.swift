@@ -333,14 +333,156 @@ final class R2Uploader: UploadStorage {
         try output.close()
     }
 
-    private func signedRequest(method: HTTPMethod, key: String, query: [(String, String)] = [], headers: [String: String] = [:]) throws -> URLRequest {
+    static func signFileRequest(_ request: FileRequest, using saved: SavedR2Connection) throws -> URL {
+        let credentials = StaticCredential(accessKeyId: saved.connection.accessKeyID, secretAccessKey: saved.secret)
+        let signer = AWSSigner(credentials: credentials, name: "s3", region: "auto")
+        let raw = try objectURL(for: request.key, connection: saved.connection)
+        guard let url = signer.processURL(url: raw) else { throw R2Issue.unexpected }
+        return signer.signURL(url: url, method: .PUT,
+                              headers: ["Content-Type": FileRequest.contentType, "If-None-Match": "*"],
+                              body: .unsignedPayload, expires: .seconds(Int64(request.duration)),
+                              date: Date(timeIntervalSince1970: Double(request.created)))
+    }
+
+    func verifyFileRequests(origin: String) async throws -> FileRequestSetupChecks {
+        let probe = try FileRequest(title: "", duration: 900, megabytes: 10)
+        let marker = Data([0x4b])
+        // Use the actual signed PUT to prove the signing contract and target key work.
+        let signed = try Self.signFileRequest(probe, using: .init(connection: connection, secret: credential.secretAccessKey))
+        var put = URLRequest(url: signed)
+        put.httpMethod = "PUT"
+        put.setValue(FileRequest.contentType, forHTTPHeaderField: "Content-Type")
+        put.setValue("*", forHTTPHeaderField: "If-None-Match")
+        put.setValue("attachment; filename*=UTF-8''KsDrop%20probe.txt", forHTTPHeaderField: "Content-Disposition")
+        do {
+            try Self.check((try await session.upload(for: put, from: marker)).1)
+            guard let received = try await receivedFile(for: probe), received.bytes == marker.count,
+                  received.filename == "KsDrop probe.txt" else {
+                throw SetupIssue("Couldn’t verify the request test file in R2.")
+            }
+        } catch {
+            try? await removeProbe(probe.key)
+            if error is SetupIssue { throw error }
+            throw R2Issue.translate(error)
+        }
+
+        // These checks are independent. A missing rule must not hide a result for the other step.
+        async let privacy = checkRequestPrivacy(key: probe.key)
+        async let browser = checkBrowserUploads(url: signed, origin: origin)
+        let checks = await FileRequestSetupChecks(privacy: privacy, browserUploads: browser)
+        do { try await removeProbe(probe.key) }
+        catch { throw SetupIssue("Couldn’t remove the setup test file. Check that the R2 key still has Object Read & Write access.") }
+        try Task.checkCancellation()
+        return checks
+    }
+
+    private func checkRequestPrivacy(key: String) async -> FileRequestSetupChecks.Check {
+        do {
+            var request = URLRequest(url: try connection.publicURL(for: key))
+            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            let (_, response) = try await session.bytes(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode
+            if status == 403 { return .passed }
+            if let status, (200..<300).contains(status) {
+                return .needsAttention("This domain can read received files. Block /_ksdrop-incoming/ in Security rules.")
+            }
+            let code = status.map { " (HTTP \($0))" } ?? ""
+            return .needsAttention("The public domain didn’t return the expected 403\(code). Check the block rule and the domain.")
+        } catch {
+            return .needsAttention("Couldn’t reach the public domain. Check the address and try again.")
+        }
+    }
+
+    private func checkBrowserUploads(url: URL, origin: String) async -> FileRequestSetupChecks.Check {
+        let headers = ["content-type", "if-none-match", "content-disposition"]
+        var preflight = URLRequest(url: url)
+        preflight.httpMethod = "OPTIONS"
+        preflight.setValue(origin, forHTTPHeaderField: "Origin")
+        preflight.setValue("PUT", forHTTPHeaderField: "Access-Control-Request-Method")
+        preflight.setValue(headers.joined(separator: ", "), forHTTPHeaderField: "Access-Control-Request-Headers")
+        do {
+            let (_, reply) = try await session.data(for: preflight)
+            guard let http = reply as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  http.value(forHTTPHeaderField: "Access-Control-Allow-Origin") == origin,
+                  Self.headerList(http, "Access-Control-Allow-Methods").contains("put"),
+                  Set(headers).isSubset(of: Self.headerList(http, "Access-Control-Allow-Headers")) else {
+                return .needsAttention("R2 didn’t allow the browser upload. Add the copied rule under CORS Policy, then check again.")
+            }
+            return .passed
+        } catch {
+            return .needsAttention("Couldn’t reach R2 to check browser uploads. Try again.")
+        }
+    }
+
+    private static func headerList(_ response: HTTPURLResponse, _ name: String) -> Set<String> {
+        Set((response.value(forHTTPHeaderField: name) ?? "").lowercased().split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) })
+    }
+
+    func receivedFile(for request: FileRequest) async throws -> ReceivedRequestFile? {
+        let head = try signedRequest(method: .HEAD, key: request.key)
+        let (_, response) = try await session.data(for: head)
+        if (response as? HTTPURLResponse)?.statusCode == 404 { return nil }
+        try Self.check(response)
+        guard let http = response as? HTTPURLResponse, let etag = http.value(forHTTPHeaderField: "ETag"),
+              let raw = http.value(forHTTPHeaderField: "Content-Length"), let size = Int64(raw), size >= 0 else {
+            throw SetupIssue("R2 didn’t return the received file’s size.")
+        }
+        return ReceivedRequestFile(filename: FileRequest.filename(from: http.value(forHTTPHeaderField: "Content-Disposition")),
+                                   bytes: size, etag: etag)
+    }
+
+    func saveReceivedFile(for request: FileRequest, expected: ReceivedRequestFile, to destination: URL) async throws {
+        guard (1...Int64(request.maxBytes)).contains(expected.bytes) else { throw SetupIssue("This file exceeds the request’s download limit or is empty.") }
+        let get = try signedRequest(method: .GET, key: request.key, headers: ["If-Match": expected.etag])
+        let (body, response) = try await session.bytes(for: get)
+        try Self.check(response)
+        guard let http = response as? HTTPURLResponse,
+              http.value(forHTTPHeaderField: "ETag") == expected.etag,
+              response.expectedContentLength == expected.bytes else {
+            throw SetupIssue("The received file changed. Refresh and try again.")
+        }
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let temp = folder.appending(path: "received")
+        guard FileManager.default.createFile(atPath: temp.path, contents: nil) else { throw R2Issue.localSpace }
+        let output = try FileHandle(forWritingTo: temp)
+        defer { try? output.close() }
+        var chunk = Data(capacity: 65_536)
+        var count: Int64 = 0
+        for try await byte in body {
+            count += 1
+            guard count <= expected.bytes else { throw SetupIssue("The received file is larger than expected.") }
+            chunk.append(byte)
+            if chunk.count == 65_536 {
+                try Task.checkCancellation()
+                try output.write(contentsOf: chunk)
+                chunk.removeAll(keepingCapacity: true)
+            }
+        }
+        guard count == expected.bytes else { throw SetupIssue("The download was incomplete. Try again.") }
+        try Task.checkCancellation()
+        try output.write(contentsOf: chunk)
+        try output.close()
+        // Keep any existing local file until the complete download is ready.
+        let data = try Data(contentsOf: temp, options: .mappedIfSafe)
+        try data.write(to: destination, options: .atomic)
+    }
+
+    private static func objectURL(for key: String, connection: R2Connection, query: [(String, String)] = []) throws -> URL {
         var components = URLComponents()
         components.scheme = "https"
         components.host = "\(connection.accountID).r2.cloudflarestorage.com"
         components.path = "/\(connection.bucket)/\(key)"
         if !query.isEmpty { components.queryItems = query.map { URLQueryItem(name: $0.0, value: $0.1) } }
+        guard let url = components.url else { throw R2Issue.unexpected }
+        return url
+    }
+
+    private func signedRequest(method: HTTPMethod, key: String, query: [(String, String)] = [], headers: [String: String] = [:]) throws -> URLRequest {
         let signer = AWSSigner(credentials: credential, name: "s3", region: "auto")
-        guard let raw = components.url, let url = signer.processURL(url: raw) else { throw R2Issue.unexpected }
+        guard let url = signer.processURL(url: try Self.objectURL(for: key, connection: connection, query: query)) else { throw R2Issue.unexpected }
         let signed = signer.signHeaders(url: url, method: method, headers: HTTPHeaders(headers.map { ($0.key, $0.value) }), body: .unsignedPayload)
         var request = URLRequest(url: url)
         request.httpMethod = method.rawValue

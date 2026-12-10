@@ -109,7 +109,7 @@ struct ConnectionSettings: View {
             Button(controller.isConnecting ? "Connecting…" : "Connect") { connect() }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(controller.isBusy || controller.pendingName != nil || draft.secretAccessKey.isEmpty)
+                .disabled(controller.isBusy || draft.secretAccessKey.isEmpty)
                 .frame(maxWidth: .infinity, alignment: .trailing)
         }
     }

@@ -131,26 +131,25 @@ final class SelectedItem: Sendable {
     }
 
     fileprivate enum Input: Sendable {
-        case file(StagedUpload, isFolderArchive: Bool = false)
+        case file(StagedUpload)
         case folder(SelectedItem)
         case clipboardFile(SelectedItem)
 
         var name: String {
             switch self {
-            case .file(let file, _): file.name
+            case .file(let file): file.name
             case .folder(let folder): folder.archiveName
             case .clipboardFile(let item): item.name
             }
         }
         var isFolder: Bool {
             switch self {
-            case .file(_, let isFolderArchive): isFolderArchive
             case .folder: true
-            case .clipboardFile: false
+            case .file, .clipboardFile: false
             }
         }
         func remove() {
-            if case let .file(file, _) = self { file.remove() }
+            if case let .file(file) = self { file.remove() }
         }
     }
 
@@ -182,24 +181,20 @@ final class SelectedItem: Sendable {
     private(set) var connection: R2Connection?
     private(set) var phase: Phase = .idle
     private(set) var setupError: String?
-    private(set) var pendingName: String?
-    private(set) var pendingIsFolder = false
     private(set) var isConnecting = false
     private(set) var isCancelling = false
     private(set) var waiting: [QueueItem] = []
     private(set) var failures: [Failure] = []
     private(set) var inputIssue: Failure?
     private(set) var hasUnreadFailures = false
-    private var hasUnreadConfirmation = false
     private(set) var activeLink: URL?
     private(set) var activeLinkCopied = false
-    var needsAttention: Bool { hasUnreadFailures || hasUnreadConfirmation }
+    var needsAttention: Bool { hasUnreadFailures }
     var isBusy: Bool { isConnecting || uploadTask != nil }
 
     // Bound staged files without silently evicting retries.
     private static let stagedLimit = 20
     @ObservationIgnored private var storage: (any UploadStorage)?
-    @ObservationIgnored private var pending: Input?
     @ObservationIgnored private var uploadID: UUID?
     @ObservationIgnored private var isShuttingDown = false
     private(set) var uploadTask: Task<Void, Never>?
@@ -266,7 +261,6 @@ final class SelectedItem: Sendable {
             try save(saved)
             connection = config
             storage = provider
-            discardConfirmation()
             // Never retry a file submitted for the old bucket in the new bucket.
             failures.forEach { $0.file?.remove() }
             failures.removeAll()
@@ -298,43 +292,6 @@ final class SelectedItem: Sendable {
         catch { reportPreparationError(error) }
     }
 
-    func stageForConfirmation(files: [URL], isFolderArchive: Bool = false) -> Bool {
-        guard pending == nil else {
-            reportInputError("Confirm or discard the previously shared file in KsDrop first.")
-            return false
-        }
-        guard canAcceptInput() else { return false }
-        do {
-            let input = try stage(files, isFolderArchive: isFolderArchive)
-            pending = input
-            pendingName = input.name
-            pendingIsFolder = input.isFolder
-            hasUnreadConfirmation = true
-            restartAttentionTimer()
-            return true
-        } catch {
-            reportPreparationError(error)
-            return false
-        }
-    }
-
-    func confirmUpload() {
-        guard !isConnecting, !isShuttingDown, let input = pending else { return }
-        pending = nil
-        pendingName = nil
-        pendingIsFolder = false
-        hasUnreadConfirmation = false
-        enqueue(input)
-    }
-
-    func discardConfirmation() {
-        pending?.remove()
-        pending = nil
-        pendingName = nil
-        pendingIsFolder = false
-        hasUnreadConfirmation = false
-    }
-
     func reportInputError(_ message: String) {
         guard !isShuttingDown else { return }
         inputIssue = Failure(name: nil, message: message, file: nil)
@@ -347,7 +304,6 @@ final class SelectedItem: Sendable {
         attentionTask?.cancel()
         attentionTask = nil
         hasUnreadFailures = false
-        hasUnreadConfirmation = false
     }
 
     private func announceFailure() {
@@ -387,7 +343,6 @@ final class SelectedItem: Sendable {
         isShuttingDown = true
         waiting.forEach { $0.input.remove() }
         waiting.removeAll()
-        discardConfirmation()
         cancel()
     }
 
@@ -435,7 +390,7 @@ final class SelectedItem: Sendable {
             reportInputError("Connect a Cloudflare R2 bucket before uploading.")
             return false
         }
-        let count = waiting.count + failures.count + (pending == nil ? 0 : 1) + (uploadTask == nil ? 0 : 1)
+        let count = waiting.count + failures.count + (uploadTask == nil ? 0 : 1)
         guard count < Self.stagedLimit else {
             reportInputError("The queue is full. Wait for an upload to finish, or remove a waiting or failed file.")
             return false
@@ -443,7 +398,7 @@ final class SelectedItem: Sendable {
         return true
     }
 
-    private func stage(_ files: [URL], isFolderArchive: Bool = false, deferFileCopy: Bool = false) throws -> Input {
+    private func stage(_ files: [URL], deferFileCopy: Bool = false) throws -> Input {
         guard files.count == 1, let file = files.first else { throw SetupIssue("Choose one file or folder at a time.") }
         guard file.isFileURL else { throw SetupIssue("Choose a local file or folder to upload.") }
         let scoped = file.startAccessingSecurityScopedResource()
@@ -452,7 +407,7 @@ final class SelectedItem: Sendable {
         guard info.isSymbolicLink != true, info.isAliasFile != true else { throw SetupIssue("Choose the original item, not an alias or symlink.") }
         if info.isDirectory == true { return .folder(try SelectedItem(file)) }
         if deferFileCopy { return .clipboardFile(try SelectedItem(file)) }
-        return .file(try StagedUpload.make(from: file), isFolderArchive: isFolderArchive)
+        return .file(try StagedUpload.make(from: file))
     }
 
     private func reportPreparationError(_ error: Error) {
@@ -490,7 +445,7 @@ final class SelectedItem: Sendable {
                 }
             }
             var prepared: StagedUpload?
-            if case let .file(file, _) = input { prepared = file }
+            if case let .file(file) = input { prepared = file }
             do {
                 try Task.checkCancellation()
                 switch input {

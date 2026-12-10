@@ -98,7 +98,6 @@ final class MenuBarIndicator: NSObject {
         }
         if unread { details.append("New upload or connection error") }
         if controller.connection == nil { details.append("R2 setup needed") }
-        else if controller.pendingName != nil { details.append("Upload confirmation needed") }
         let value = details.isEmpty ? nil : details.joined(separator: ". ")
         button.setAccessibilityValue(value)
         button.toolTip = value.map { "KsDrop — \($0)" } ?? "KsDrop"

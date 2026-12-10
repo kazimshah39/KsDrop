@@ -9,8 +9,8 @@ options:
 # The app and its Share extension must have matching versions and slices.
 settings:
   base:
-    MARKETING_VERSION: "0.27.0"
-    CURRENT_PROJECT_VERSION: "36"
+    MARKETING_VERSION: "0.27.2"
+    CURRENT_PROJECT_VERSION: "38"
     ARCHS: arm64
     ENABLE_APP_SANDBOX: YES
     ENABLE_HARDENED_RUNTIME: YES

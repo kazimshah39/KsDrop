@@ -3,7 +3,6 @@ import Foundation
 
 /// Shared by the app and Share extension. Only filtered, data-only copies are given to the ZIP writer.
 enum FolderArchive {
-    static let shareMarker = "com.ksdrop.mac.share-input"
     static let maxSize: Int64 = 4_995 * 1024 * 1024 * 1024 / 1_000
     static let exclusions = "Hidden files and symlinks are skipped."
 
@@ -45,9 +44,9 @@ enum FolderArchive {
         try manager.createDirectory(at: tree, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         // Canonicalize the selected root (e.g. /var -> /private/var), then never follow a
         // symlink inside it. The filtered tree lives in the process's own temp directory.
-        let canonicalSource = source.resolvingSymlinksInPath()
-        let workPath = work.resolvingSymlinksInPath().path
-        let sourcePrefix = canonicalSource.path.hasSuffix("/") ? canonicalSource.path : canonicalSource.path + "/"
+        guard let sourcePath = canonicalPath(source), let workPath = canonicalPath(work) else { throw Failure.unreadable }
+        let canonicalSource = URL(fileURLWithPath: sourcePath, isDirectory: true)
+        let sourcePrefix = sourcePath.hasSuffix("/") ? sourcePath : sourcePath + "/"
         guard !workPath.hasPrefix(sourcePrefix) else { throw Failure.notFolder }
         try copyTree(from: canonicalSource, to: tree, keys: keys)
         try Task.checkCancellation()
@@ -97,7 +96,7 @@ enum FolderArchive {
                 if info.isDirectory == true && info.isSymbolicLink != true { entries.skipDescendants() }
                 continue
             }
-            guard entry.path.hasPrefix(prefix), entry.resolvingSymlinksInPath().path == entry.path else { throw Failure.unreadable }
+            guard entry.path.hasPrefix(prefix), canonicalPath(entry) == entry.path else { throw Failure.unreadable }
             // Some ZIP readers treat backslash as a directory separator.
             guard !entry.lastPathComponent.contains("\\") else { throw Failure.unsupported }
             let relative = String(entry.path.dropFirst(prefix.count))
@@ -109,6 +108,15 @@ enum FolderArchive {
             } else { throw Failure.unsupported }
         }
         if traversalFailed { throw Failure.unreadable }
+    }
+
+    private static func canonicalPath(_ url: URL) -> String? {
+        // Foundation can shorten /private/tmp to /tmp while enumeration keeps the full path.
+        url.withUnsafeFileSystemRepresentation { path in
+            guard let path, let resolved = realpath(path, nil) else { return nil }
+            defer { free(resolved) }
+            return String(cString: resolved)
+        }
     }
 
     private static func copyFileData(from source: URL, to destination: URL) throws {

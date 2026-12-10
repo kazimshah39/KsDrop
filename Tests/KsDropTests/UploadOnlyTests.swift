@@ -290,23 +290,19 @@ final class UploadOnlyTests: XCTestCase {
         withExtendedLifetime(indicator) {}
     }
 
-    @MainActor func testNewAttentionRestartsTimerAndKeepsPendingConfirmation() async throws {
-        let source = try testFile(Data([1]))
-        defer { try? FileManager.default.removeItem(at: source.deletingLastPathComponent()) }
+    @MainActor func testNewErrorRestartsAttentionTimer() async throws {
         let saved = try SavedR2Connection(connection: config(), secret: "fixture")
         let storage = FakeStorage(url: link)
         let model = UploadController(load: { saved }, save: { _ in }, makeStorage: { _ in storage },
                                      attentionDuration: .milliseconds(240), copy: { _ in XCTFail("Unexpected clipboard write") })
-        XCTAssertTrue(model.stageForConfirmation(files: [source]))
+        model.reportInputError("First error")
         try await Task.sleep(for: .milliseconds(150))
         model.reportInputError("New error")
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertTrue(model.needsAttention)
         for _ in 0..<40 where model.needsAttention { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertFalse(model.needsAttention)
-        XCTAssertEqual(model.pendingName, source.lastPathComponent)
         XCTAssertEqual(model.inputIssue?.message, "New error")
-        model.discardConfirmation()
     }
 
     @MainActor func testNativeMenuButtonClearsBusyCueAfterCancellation() async throws {
@@ -447,7 +443,7 @@ final class UploadOnlyTests: XCTestCase {
         let larger = NSSize(width: 850, height: 550)
         XCTAssertEqual(workspace.windowWillResize(window, to: larger), larger)
         let host = try XCTUnwrap(window.contentViewController)
-        for section in [WorkspaceWindow.Section.connection, .general, .history] {
+        for section in [WorkspaceWindow.Section.requests, .connection, .general, .history] {
             XCTAssertTrue(window === workspace.windowForPresentation(section))
             XCTAssertEqual(workspace.navigation.section, section)
             XCTAssertTrue(window.contentViewController === host)
@@ -588,6 +584,19 @@ final class UploadOnlyTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appending(path: "Outside.txt").path))
     }
 
+    func testFolderArchiveUsesTheSameCanonicalPathAsEnumeration() throws {
+        let temp = FileManager.default.temporaryDirectory
+        let canonicalTemp = temp.path.hasPrefix("/var/") ? URL(fileURLWithPath: "/private" + temp.path, isDirectory: true) : temp
+        let root = canonicalTemp.appending(path: UUID().uuidString)
+        let folder = root.appending(path: "Finder Folder", directoryHint: .isDirectory)
+        let zip = root.appending(path: "Result.zip")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("example".utf8).write(to: folder.appending(path: "Report.txt"))
+        _ = try FolderArchive.create(from: folder, at: zip, maxSize: 1_000_000)
+        XCTAssertEqual(try unzip(["-p", zip.path, "Finder Folder/Report.txt"]), "example")
+    }
+
     @MainActor func testCancelFolderPreparationAdvancesQueueWithoutCopyingAZIPLink() async throws {
         let (folder, workspace) = try folderFixture()
         defer { try? FileManager.default.removeItem(at: workspace) }
@@ -603,30 +612,6 @@ final class UploadOnlyTests: XCTestCase {
         XCTAssertEqual(model.recentUploads.map(\.name), ["Next.png"])
         XCTAssertTrue(model.failures.isEmpty)
         XCTAssertEqual(clipboard, [link])
-    }
-
-    @MainActor func testFolderWaitsForConfirmation() async throws {
-        let (folder, workspace) = try folderFixture()
-        defer { try? FileManager.default.removeItem(at: workspace) }
-        let storage = FakeStorage(url: link)
-        let model = try makeModel(storage) { _ in XCTFail("Unexpected clipboard write") }
-        XCTAssertTrue(model.stageForConfirmation(files: [folder]))
-        XCTAssertTrue(model.pendingIsFolder)
-        XCTAssertEqual(model.pendingName, "Client Photos.zip")
-        XCTAssertNil(model.uploadTask)
-        model.discardConfirmation()
-        let uploaded = await storage.uploadedBytes
-        XCTAssertTrue(uploaded.isEmpty)
-        XCTAssertFalse(model.pendingIsFolder)
-
-        // The Share extension supplies a prepared ZIP, marked as a folder for the menu.
-        let archive = workspace.appending(path: "Client Photos.zip")
-        try Data([1, 2, 3]).write(to: archive)
-        XCTAssertTrue(model.stageForConfirmation(files: [archive], isFolderArchive: true))
-        XCTAssertTrue(model.pendingIsFolder)
-        XCTAssertEqual(model.pendingName, "Client Photos.zip")
-        XCTAssertNil(model.uploadTask)
-        model.discardConfirmation()
     }
 
     private func folderFixture() throws -> (folder: URL, workspace: URL) {
@@ -658,27 +643,38 @@ final class UploadOnlyTests: XCTestCase {
         return String(decoding: output, as: UTF8.self)
     }
 
-    @MainActor func testShareConfirmationDoesNotSendUntilAccepted() async throws {
-        let source = try testFile(Data("shared".utf8))
+    @MainActor func testUploadServiceStartsImmediatelyAndQueuesShareSnapshot() async throws {
+        let bytes = Data("shared".utf8)
+        let source = try testFile(Data([1]))
+        let directory = source.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sharedZip = directory.appending(path: "Client Photos.zip")
+        try bytes.write(to: sharedZip)
         let storage = FakeStorage(url: link)
         var clipboard: [URL] = []
         let model = try makeModel(storage) { clipboard.append($0) }
-        XCTAssertTrue(model.stageForConfirmation(files: [source]))
-        XCTAssertTrue(model.needsAttention)
-        model.acknowledgeAttention()
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.writeObjects([source as NSURL]))
+        KsDropAppDelegate.submitServiceInput(pasteboard, to: model)
+        XCTAssertNotNil(model.uploadTask)
+
+        // The extension sends a file URL and removes its temporary ZIP on return.
+        let item = NSPasteboardItem()
+        XCTAssertTrue(item.setString(sharedZip.absoluteString, forType: .fileURL))
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.writeObjects([item]))
+        KsDropAppDelegate.submitServiceInput(pasteboard, to: model)
+        try FileManager.default.removeItem(at: sharedZip)
+        XCTAssertEqual(model.waiting.map(\.name), ["Client Photos.zip"])
         XCTAssertFalse(model.needsAttention)
-        try FileManager.default.removeItem(at: source.deletingLastPathComponent())
-        XCTAssertEqual(model.pendingName, source.lastPathComponent)
-        XCTAssertNil(model.uploadTask)
         XCTAssertTrue(clipboard.isEmpty)
-        model.submit(image: Data([1]), filename: "active")
-        model.confirmUpload()
-        XCTAssertFalse(model.needsAttention)
-        XCTAssertEqual(model.waiting.map(\.name), [source.lastPathComponent])
         await finishQueue(model)
         XCTAssertEqual(clipboard, [link, link])
         let received = await storage.uploadedBytes
-        XCTAssertEqual(received, [Data([1]), Data("shared".utf8)])
+        XCTAssertEqual(received, [Data([1]), bytes])
     }
 
     @MainActor func testSetupPersistsOnlyAfterConnectionPasses() async throws {
@@ -849,7 +845,39 @@ final class UploadOnlyTests: XCTestCase {
     }
 }
 
+final class FileRequestSetupTransportTests: XCTestCase {
+    func testSetupReportsBothChecksAndDeletesTheProbe() async throws {
+        let origin = await FileRequestController.pageOrigin
+        let config = try R2Connection(accountID: String(repeating: "a", count: 32), bucket: "fixture-bucket",
+                                      domain: "files.example.com", accessKeyID: "example")
+        for (publicStatus, allowsBrowser) in [(200, true), (403, false), (403, true)] {
+            let transport = PinnedR2Transport(setup: .init(publicStatus: publicStatus, allowedOrigin: allowsBrowser ? origin : nil))
+            let session = transport.makeSession()
+            defer { transport.close(session) }
+            let uploader = R2Uploader(.init(connection: config, secret: "fixture"), session: session, controlClient: transport)
+            let checks = try await uploader.verifyFileRequests(origin: origin)
+            XCTAssertEqual(checks.privacy == .passed, publicStatus == 403)
+            XCTAssertEqual(checks.browserUploads == .passed, allowsBrowser)
+            XCTAssertEqual(checks.passed, publicStatus == 403 && allowsBrowser)
+            let requests = transport.takeRequests()
+            XCTAssertEqual(requests.map(\.operation).sorted(), ["DELETE", "GET", "HEAD", "OPTIONS", "PUT"])
+            XCTAssertEqual(requests.last?.operation, "DELETE")
+            XCTAssertFalse(requests.first { $0.operation == "GET" }?.hasSigningHeaders ?? true)
+            XCTAssertEqual(requests.first { $0.operation == "OPTIONS" }?.origin, origin)
+        }
+    }
+}
+
 private final class PinnedR2Transport: AWSHTTPClient, Sendable {
+    struct SetupFixture {
+        let publicStatus: Int
+        let allowedOrigin: String?
+    }
+
+    private let setup: SetupFixture?
+
+    init(setup: SetupFixture? = nil) { self.setup = setup }
+
     struct Request {
         let operation: String
         let host: String?
@@ -858,6 +886,7 @@ private final class PinnedR2Transport: AWSHTTPClient, Sendable {
         let hasSigningHeaders: Bool
         let precondition: String?
         let writeID: String?
+        let origin: String?
 
         init(method: String, url: URL, header: (String) -> String?) {
             let target = URLComponents(url: url, resolvingAgainstBaseURL: false)
@@ -868,6 +897,7 @@ private final class PinnedR2Transport: AWSHTTPClient, Sendable {
             hasSigningHeaders = ["Authorization", "X-Amz-Date", "X-Amz-Content-Sha256", "X-Amz-Security-Token"].contains { header($0) != nil }
             precondition = header("If-None-Match")
             writeID = header("x-amz-meta-ksdrop-write-id")
+            origin = header("Origin")
             if let part = query.first(where: { $0.name == "partNumber" })?.value {
                 operation = "part:\(part)"
             } else if query.contains(where: { $0.name == "uploads" }) {
@@ -918,6 +948,20 @@ private final class PinnedR2Transport: AWSHTTPClient, Sendable {
     func respond(to request: Request) -> (Int, [String: String], String?) {
         state.withLock {
             $0.requests.append(request)
+            if let setup {
+                if request.host == "files.example.com" { return (setup.publicStatus, [:], nil) }
+                switch request.operation {
+                case "PUT", "DELETE": return (204, [:], nil)
+                case "HEAD":
+                    return (200, ["ETag": "\"fixture\"", "Content-Length": "1",
+                                  "Content-Disposition": "attachment; filename*=UTF-8''KsDrop%20probe.txt"], nil)
+                case "OPTIONS":
+                    guard let origin = setup.allowedOrigin else { return (403, [:], nil) }
+                    return (204, ["Access-Control-Allow-Origin": origin, "Access-Control-Allow-Methods": "PUT",
+                                  "Access-Control-Allow-Headers": "content-type, if-none-match, content-disposition"], nil)
+                default: return (500, [:], nil)
+                }
+            }
             if request.host == "files.example.com" {
                 return request.operation == "HEAD" && !request.hasSigningHeaders ? (200, [:], nil) : (403, [:], nil)
             }

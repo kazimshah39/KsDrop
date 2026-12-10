@@ -5,12 +5,14 @@ import SwiftUI
 final class WorkspaceWindow: NSObject, NSWindowDelegate {
     enum Section: String, CaseIterable {
         case history = "History"
+        case requests = "File Requests"
         case connection = "Cloudflare R2"
         case general = "General"
 
         var icon: String {
             switch self {
             case .history: "clock"
+            case .requests: "tray.and.arrow.down"
             case .connection: "externaldrive"
             case .general: "gearshape"
             }
@@ -27,16 +29,18 @@ final class WorkspaceWindow: NSObject, NSWindowDelegate {
     private static let sizeKey = "workspaceContentSize"
     let navigation = Navigation()
     private let controller: UploadController
+    private let requests: FileRequestController?
     private let defaults: UserDefaults
     private let visibleFrame: (NSWindow) -> NSRect?
     private let setActivationPolicy: (NSApplication.ActivationPolicy) -> Void
     private var window: NSWindow?
     private var isPresented = false
 
-    init(controller: UploadController, defaults: UserDefaults = .standard,
+    init(controller: UploadController, requests: FileRequestController? = nil, defaults: UserDefaults = .standard,
          visibleFrame: @escaping (NSWindow) -> NSRect? = { ($0.screen ?? NSScreen.main)?.visibleFrame },
          setActivationPolicy: @escaping (NSApplication.ActivationPolicy) -> Void = { _ = NSApp.setActivationPolicy($0) }) {
         self.controller = controller
+        self.requests = requests
         self.defaults = defaults
         self.visibleFrame = visibleFrame
         self.setActivationPolicy = setActivationPolicy
@@ -47,7 +51,7 @@ final class WorkspaceWindow: NSObject, NSWindowDelegate {
         let window = window ?? makeWindow()
         if window.contentViewController == nil {
             let frame = window.frame
-            let host = NSHostingController(rootView: WorkspaceView(controller: controller, navigation: navigation))
+            let host = NSHostingController(rootView: WorkspaceView(controller: controller, requests: requests ?? FileRequestController(defaults: defaults), navigation: navigation))
             host.sizingOptions = []
             window.contentViewController = host
             // Installing the hosting controller can reset the AppKit frame.
@@ -131,11 +135,13 @@ final class WorkspaceWindow: NSObject, NSWindowDelegate {
 private struct WorkspaceView: View {
     typealias Section = WorkspaceWindow.Section
     let controller: UploadController
+    let requests: FileRequestController
     let navigation: WorkspaceWindow.Navigation
     @State private var draft: ConnectionDraft
 
-    init(controller: UploadController, navigation: WorkspaceWindow.Navigation) {
+    init(controller: UploadController, requests: FileRequestController, navigation: WorkspaceWindow.Navigation) {
         self.controller = controller
+        self.requests = requests
         self.navigation = navigation
         _draft = State(initialValue: ConnectionDraft(connection: controller.connection))
     }
@@ -160,6 +166,8 @@ private struct WorkspaceView: View {
                 switch navigation.section {
                 case .history:
                     HistoryView(controller: controller)
+                case .requests:
+                    FileRequestsView(uploads: controller, requests: requests)
                 case .connection:
                     ScrollView { ConnectionSettings(controller: controller, draft: draft).padding(20) }
                 case .general:

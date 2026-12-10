@@ -1,0 +1,121 @@
+:root {
+  color-scheme: light dark;
+  --page: #edf3f1;
+  --panel: #fff;
+  --ink: #172621;
+  --muted: #4b6158;
+  --line: #a4b8af;
+  --teal: #00665a;
+  --button-ink: #fff;
+  --error: #a12721;
+  font: 100% / 1.5 system-ui, sans-serif;
+  background: var(--page);
+  color: var(--ink);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #101b18;
+    --panel: #192622;
+    --ink: #e7f2ed;
+    --muted: #b2c7be;
+    --line: #6d867b;
+    --teal: #7bdec9;
+    --button-ink: #082e26;
+    --error: #ffaaa0;
+  }
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none; }
+
+body {
+  margin: 0;
+  padding: clamp(1rem, 6vw, 4rem) 1rem;
+}
+
+.request {
+  max-width: 30rem;
+  margin-inline: auto;
+  padding: clamp(1.25rem, 5vw, 2.25rem);
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: var(--panel);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  margin: 0 0 1.25rem;
+  font-size: .875rem;
+  font-weight: 650;
+}
+
+.mark {
+  padding: 0 .35rem .1rem;
+  border-bottom: .15rem solid currentColor;
+  color: var(--teal);
+  font: 700 1.125rem / 1.1 ui-monospace, monospace;
+}
+
+h1 {
+  margin: 0;
+  font-size: clamp(1.75rem, 5vw, 2.125rem);
+  line-height: 1.15;
+  letter-spacing: -.03em;
+}
+
+.request-title {
+  margin: .65rem 0 0;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+
+form { margin-top: 1.5rem; }
+label { font-weight: 650; }
+.hint { margin: .15rem 0 .55rem; color: var(--muted); }
+
+input, button {
+  min-height: 2.75rem;
+  border: 1px solid var(--line);
+  border-radius: .5rem;
+  font: inherit;
+}
+
+input {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: .35rem;
+}
+
+input::file-selector-button {
+  min-height: 2rem;
+  margin-inline-end: .5rem;
+  font: inherit;
+}
+
+button {
+  margin-top: .9rem;
+  padding: .5rem 1.15rem;
+  border-color: transparent;
+  background: var(--teal);
+  color: var(--button-ink);
+  font-weight: 650;
+}
+
+button:not(:disabled) { cursor: pointer; }
+button:disabled { background: var(--panel); color: var(--muted); border-color: var(--line); }
+
+:focus-visible { outline: 2px solid var(--teal); outline-offset: 3px; }
+
+progress {
+  width: 100%;
+  margin-top: .9rem;
+  accent-color: var(--teal);
+}
+
+.status { margin: .75rem 0 0; }
+.status:empty { margin: 0; }
+.status[data-error] { color: var(--error); }

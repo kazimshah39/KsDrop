@@ -30,7 +30,8 @@ final class KsDropAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegat
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
     private var didStart = false
-    private lazy var workspaceWindow = WorkspaceWindow(controller: controller)
+    private lazy var requests = FileRequestController()
+    private lazy var workspaceWindow = WorkspaceWindow(controller: controller, requests: requests)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard NSClassFromString("XCTestCase") == nil,
@@ -48,7 +49,8 @@ final class KsDropAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegat
         popover.contentViewController = NSHostingController(rootView: UploadPanel(
             controller: controller,
             uploadClipboard: { [weak self] in self?.uploadClipboard() },
-            openWorkspace: { [weak self] section in self?.showWorkspace(section) }
+            openWorkspace: { [weak self] section in self?.showWorkspace(section) },
+            copyFileRequest: { [weak self] in self?.copyFileRequest() }
         ))
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
@@ -100,21 +102,27 @@ final class KsDropAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegat
     }
 
     @objc func uploadFiles(_ pasteboard: NSPasteboard, userData: String?, error _: AutoreleasingUnsafeMutablePointer<NSString?>) {
-        let finder = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder"
+        Self.submitServiceInput(pasteboard, to: controller)
+    }
+
+    static func submitServiceInput(_ pasteboard: NSPasteboard, to controller: UploadController) {
         let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
         guard urls.count == 1 else {
             controller.reportInputError("Select one local file or folder to upload.")
             return
         }
-        // Share handoffs always need confirmation, even when Finder is frontmost.
-        let shareType = NSPasteboard.PasteboardType(FolderArchive.shareMarker)
-        let shared = pasteboard.string(forType: shareType)
-        if finder && shared == nil {
-            controller.submit(files: urls)
-        } else {
-            // Report input issues in KsDrop, not in a separate Services error dialog.
-            _ = controller.stageForConfirmation(files: urls, isFolderArchive: shared == "folder")
+        // Both menu choices are explicit upload requests, regardless of the frontmost app.
+        controller.submit(files: urls)
+    }
+
+    private func copyFileRequest() {
+        guard let connection = controller.connection, requests.available(for: connection) else {
+            showWorkspace(.requests)
+            return
         }
+        guard !controller.isConnecting else { return }
+        do { try requests.create(using: connection) }
+        catch { controller.reportInputError("Couldn’t copy the request link. Open File Requests and try again.") }
     }
 
     func uploadClipboard() {

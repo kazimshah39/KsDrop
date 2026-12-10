@@ -7,6 +7,9 @@ struct UploadPanel: View {
     let uploadClipboard: () -> Void
 
     let openWorkspace: (WorkspaceWindow.Section) -> Void
+    var copyFileRequest: () -> Void = {}
+    @State private var requestCopied = false
+    @State private var requestFeedbackTask: Task<Void, Never>?
     @State private var copiedUploadID: UUID?
     @State private var copyFeedbackTask: Task<Void, Never>?
 
@@ -43,13 +46,30 @@ struct UploadPanel: View {
 
     private var details: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if let name = controller.pendingName { confirmation(for: name) }
             if let issue = controller.inputIssue { failureRow(issue) }
             if !controller.waiting.isEmpty { waitingUploads }
             if !controller.failures.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     sectionLabel("Failed uploads")
                     ForEach(controller.failures) { failure in failureRow(failure) }
+                }
+            }
+            if controller.connection != nil {
+                HStack {
+                    Button(requestCopied ? "Request link copied" : "Copy File Request Link") {
+                        let clipboard = NSPasteboard.general
+                        let change = clipboard.changeCount
+                        copyFileRequest()
+                        guard clipboard.changeCount != change else { return }
+                        requestCopied = true
+                        requestFeedbackTask?.cancel()
+                        requestFeedbackTask = Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(2))
+                            if !Task.isCancelled { requestCopied = false }
+                        }
+                    }.disabled(controller.isConnecting)
+                    Spacer()
+                    Button("File Requests…") { openWorkspace(.requests) }.buttonStyle(.link).font(.caption)
                 }
             }
             recentUploads
@@ -183,22 +203,6 @@ struct UploadPanel: View {
             }
             Text(failure.message).font(.caption).foregroundStyle(.secondary)
                 .lineLimit(3).help(failure.message)
-        }
-    }
-
-    private func confirmation(for name: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Confirm upload").font(.headline)
-            Text(name).lineLimit(2).textSelection(.enabled)
-            if controller.pendingIsFolder {
-                Text(FolderArchive.exclusions).font(.caption).foregroundStyle(.secondary)
-            }
-            HStack {
-                Button("Discard") { controller.discardConfirmation() }
-                Spacer()
-                Button(controller.isBusy ? "Add to queue" : "Upload") { controller.confirmUpload() }
-                    .buttonStyle(.borderedProminent)
-            }
         }
     }
 
