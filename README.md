@@ -10,12 +10,12 @@ KsDrop is a macOS menu bar app that uploads a file to your Cloudflare R2 bucket 
 
 ## Install
 
-Download the signed DMG from [GitHub Releases](https://github.com/kazimshah39/KsDrop/releases) when one is available. Open it and drag KsDrop to Applications. Until the first signed release is published, you can [build from source](#build-and-test).
+Download the signed DMG from [GitHub Releases](https://github.com/kazimshah39/KsDrop/releases/latest). Open it and drag KsDrop to Applications. You can also [build from source](#build-and-test).
 
 ## Set up and upload
 
-1. Have an R2 bucket with an [active public custom domain](https://developers.cloudflare.com/r2/buckets/public-buckets/#connect-a-bucket-to-a-custom-domain) in Cloudflare.
-2. Open the KsDrop menu and choose **Connect Cloudflare…**. Sign in, approve the requested permissions (including **Account API Tokens Write**), and select your bucket and domain. KsDrop creates an upload key for that bucket, checks the public link, and sets up File Requests. There are no keys or rules to paste.
+1. Choose **Connect Cloudflare…** from the KsDrop menu. Sign in and approve the requested permissions (including **Account API Tokens Write**).
+2. Choose **Create Public Bucket** to set up `ksdrop-public-<account-id>` with a built-in `r2.dev` address. KsDrop can reuse that bucket on another Mac if its setup record is intact and its address is still enabled. Or choose **Use Existing Bucket…** to keep an existing `r2.dev` or custom address. KsDrop verifies the address and saves a bucket-only key. It never enables public access on an existing bucket or changes retention. Cloudflare rate-limits [development addresses](https://developers.cloudflare.com/r2/buckets/public-buckets/#public-development-url); you can choose a custom address that you attach in R2.
 3. Copy a file, folder, or image, then press **⌘U** or click **Paste and upload** in the KsDrop menu. You can also use Finder’s **Upload with KsDrop** service or **Share → KsDrop** in apps that offer it. Both menu actions upload directly, without another confirmation or opening the KsDrop pop-up.
 
 A folder becomes one ZIP and one public link, such as `https://files.example.com/Client-Photos-m7Q3pT8x.zip`. KsDrop keeps the visible folder structure, including empty subfolders, and skips hidden items, aliases, and symlinks. It leaves the original folder untouched. For a clipboard or Finder upload, you can cancel from the menu while KsDrop is creating the ZIP.
@@ -28,17 +28,34 @@ Submit more files one at a time to add them to the queue. KsDrop uploads them in
 
 New links put a cleaned-up filename directly after your public domain. KsDrop keeps capitalization, removes common accents, and turns runs of spaces or punctuation into one hyphen. For example, `Café + Menu.PDF` becomes `Cafe-Menu-m7Q3pT8x.PDF`. The code uses eight random letters or digits. If no letters or digits remain in the name, KsDrop uses `File` before the random code. KsDrop never overwrites an existing object or silently changes a URL it already copied. Files on your Mac and older links stay unchanged.
 
-The KsDrop window remembers its size and adds a Dock icon while it’s open. Closing it removes the Dock icon without quitting KsDrop. Clicking the menu-bar K still opens only the upload pop-up. The menu shows up to five recent uploads. Choose **View History…** to search filenames, copy older links, or load more entries. History is stored on your Mac and browsing it doesn’t contact R2. A history entry means R2 confirmed the upload, not that the public domain was checked again. To check a URL, right-click its entry in **History** and choose **Check Public Link**. If your custom domain uses Cloudflare caching, [avoid caching `404` responses](https://developers.cloudflare.com/cache/how-to/configure-cache-status-code/) so opening a link early doesn’t keep it broken after the upload finishes.
+The KsDrop window remembers its size and adds a Dock icon while it’s open. Closing it removes the Dock icon without quitting KsDrop. Clicking the menu-bar K still opens only the upload pop-up. The menu shows up to five recent uploads. Open the **Settings** gear and choose **History** in the sidebar to search filenames, copy older links, or load more entries. History is stored on your Mac and browsing it doesn’t contact R2. A history entry means R2 confirmed the upload, not that the public domain was checked again. To check a URL, right-click its entry in **History** and choose **Check Public Link**. If your custom domain uses Cloudflare caching, [avoid caching `404` responses](https://developers.cloudflare.com/cache/how-to/configure-cache-status-code/) so opening a link early doesn’t keep it broken after the upload finishes.
 
 The filename is visible in the link. Anyone with the link can download the file; don’t upload private material to a public bucket. R2 credentials are stored in the macOS Keychain. The app does not run a local server, collect telemetry, or check for updates.
 
 ## File Requests
 
-**Copy File Request Link** in the menu bar uses your saved defaults (one file, one hour, 25 MB). In **File Requests**, use **New request** to change the expiry, size limit, or optional title for one link. For an agent or script, choose **Copy Upload Command** and replace the example file path. The page and command use the same upload slot.
+Click the tray-and-arrow icon beside the Settings gear in the menu-bar pop-up to copy a link using **Request settings → Defaults for new links** (initially one file, one hour, 25 MB per file). Before setup, the icon opens **File Requests** instead. Set **Max files** to any whole number from **1 to 20** in Request settings, or override it for one link under **New request**. Guests can select multiple files or return to the same link for unused slots. For a script, choose **Copy Upload Command**, pick a slot if there’s more than one, and replace the example file path.
 
-KsDrop blocks access to `/_ksdrop-incoming/` on the bucket’s attached public domains and adds a CORS rule for the [request page](https://ksdrop-request.kazimshah39.workers.dev/). Normal uploads stay public. If `r2.dev` is on, KsDrop asks before turning it off because existing links that use it will stop working. Do not use a bucket that a public Worker or another gateway serves independently. After changing bucket access or domains, run **Manage Cloudflare Setup** before issuing more links.
+Choose **Enable File Requests** in **File Requests**, then approve access in Cloudflare. KsDrop creates or reuses a private intake bucket in the same account and verifies browser uploads from your public R2 address. No new domain, Worker, or database is needed. If you change your public address or intake settings, recheck File Requests setup. Don’t enable public access on the intake bucket.
 
-The page is not stored in your bucket. The sender uploads straight to R2 and doesn't need an account or your credentials. **Refresh Status** checks the specific upload; **Download** saves it locally without making it public. Share links only with intended senders: the upload URL stays valid until expiry, and deleting the received object early can reopen the slot. The size setting is enforced by the page and by KsDrop before download, not by R2 on arrival. R2’s existing deletion rules still apply to received files, so download anything you need before it’s removed.
+Setup publishes one reusable upload page at `/r` on your existing `r2.dev` address or custom domain. **Create & Copy Link** saves a small encrypted record to your public bucket before copying the link. All requests use the same link length: 76 characters on `r2.dev` or 50 on `files.example.com`, even for 20 files and a title. The sender’s browser fetches the record and unlocks it using the secret after `#`. Share the full link only with the intended sender. Enable File Requests again after upgrading; old development history is not imported and ordinary upload links are unchanged.
+
+Keep the `/r` object outside all automatic deletion rules. Setup also stops if a rule could remove active request records under `_ksdrop-requests-v3/`. KsDrop does not change existing rules or delete records after expiry. If you want cleanup, you can set a Cloudflare R2 age rule for that exact prefix (for example, seven days); upload permissions still expire at the original deadline. If the upload page goes missing, **Check & Repair** in File Requests (under **Request settings** if no issue has been detected) restores it without overwriting another file. Unexpired links work again if their encrypted records still exist.
+
+The sender doesn’t need an account. **Refresh Status** checks only the slots in that request; **Download** lets you save received files individually without making them public or deleting them. Deleting a received object before the link expires can reopen its slot. The size setting applies per file in the sender page and before download, not at R2 on arrival.
+
+## Cloudflare sign-in
+
+KsDrop reuses a valid Cloudflare sign-in for setup and retention settings. If Cloudflare allows session renewal, KsDrop remembers the sign-in on this Mac in Keychain. Use **Forget Cloudflare Sign-In on This Mac** in Cloudflare R2 settings to sign in again or approve a different account. Uploads and existing links keep working.
+
+## Automatic deletion
+
+In **Settings → Cloudflare R2 → Retention**, each bucket shows the last checked KsDrop rule. Use **Check Rules** to refresh it from Cloudflare or **Edit…** to change it. Save a rule to delete objects after **7, 30, or 90 days**, or choose **No KsDrop rule** to remove only the rule KsDrop added. Other rules stay in effect and may delete files sooner.
+
+- **Public uploads:** The rule covers the entire public bucket, including existing files, files uploaded outside KsDrop, the `/r` upload page, and encrypted request records. Saving a public rule disables new File Requests and can break existing request links. For automatic deletion alongside File Requests, use a Cloudflare prefix rule that leaves `/r` alone and keeps encrypted records until their requests expire.
+- **Private received files:** The rule applies only to received files, not to the expiry of the request link. Existing files that qualify can be deleted too.
+
+KsDrop doesn’t change retention at setup. R2 typically removes objects within 24 hours after they reach their expiration age. Removing a rule won’t restore deleted files. See [R2 lifecycle rules](https://developers.cloudflare.com/r2/buckets/object-lifecycles/).
 
 ## Build and test
 

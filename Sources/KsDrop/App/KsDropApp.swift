@@ -50,7 +50,16 @@ final class KsDropAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegat
             controller: controller,
             uploadClipboard: { [weak self] in self?.uploadClipboard() },
             openWorkspace: { [weak self] section in self?.showWorkspace(section) },
-            copyFileRequest: { [weak self] in self?.copyFileRequest() },
+            fileRequestsReady: { [weak self] in
+                guard let self else { return false }
+                return self.requests.available(for: self.controller.connection)
+            },
+            requestInProgress: { [weak self] in self?.requests.isCreating == true },
+            requestActionBlocked: { [weak self] in
+                guard let self else { return true }
+                return self.requests.working != nil || self.workspaceWindow.isChangingCloudflareSettings
+            },
+            copyFileRequest: { [weak self] in await self?.copyFileRequest() ?? false },
             connectCloudflare: { [weak self] in
                 self?.popover.performClose(nil)
                 self?.workspaceWindow.connectCloudflare()
@@ -119,14 +128,17 @@ final class KsDropAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegat
         controller.submit(files: urls)
     }
 
-    private func copyFileRequest() {
+    private func copyFileRequest() async -> Bool {
+        guard !controller.isConnecting, !workspaceWindow.isChangingCloudflareSettings else { return false }
         guard let connection = controller.connection, requests.available(for: connection) else {
             showWorkspace(.requests)
-            return
+            return false
         }
-        guard !controller.isConnecting else { return }
-        do { try requests.create(using: connection) }
-        catch { controller.reportInputError("Couldn’t copy the request link. Open File Requests and try again.") }
+        let copied = await requests.create(using: connection)
+        if !copied, let status = requests.feedback.current, status.kind == .error {
+            controller.reportInputError(status.text, name: "Couldn’t copy the request link")
+        }
+        return copied
     }
 
     func uploadClipboard() {

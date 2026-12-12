@@ -2,27 +2,29 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-__KSDROP_SCRIPT_HASH__'; style-src 'sha256-__KSDROP_STYLE_HASH__'; connect-src 'self' __KSDROP_R2_ORIGIN__; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, nofollow">
-  <title>Send a file · KsDrop</title>
-  <link rel="stylesheet" href="./style.css">
-  <script type="module" src="./page.mjs"></script>
+  <meta id="request-target" name="ksdrop-target" data-account="__KSDROP_ACCOUNT__" data-bucket="__KSDROP_BUCKET__">
+  <title>Send files · KsDrop</title>
+  <style>__KSDROP_STYLE__</style>
 </head>
 <body>
   <main class="request">
     <p class="brand"><span class="mark" aria-hidden="true">K</span> KsDrop</p>
-    <h1>Send a file</h1>
+    <h1>Send files</h1>
     <p id="request-title" class="request-title" dir="auto" hidden></p>
     <form id="upload-form" hidden>
-      <label for="file">Choose one file</label>
+      <label for="file">Choose files</label>
       <p id="file-limit" class="hint"></p>
-      <input id="file" type="file" required aria-describedby="file-limit">
+      <input id="file" type="file" multiple aria-describedby="file-limit">
       <button id="upload" type="submit" disabled>Upload</button>
     </form>
     <progress id="progress" aria-label="Upload progress" hidden></progress>
     <p id="status" class="status" role="status"></p>
     <noscript><p>Enable JavaScript to send a file.</p></noscript>
   </main>
+  <script>__KSDROP_SCRIPT__</script>
 </body>
 </html>

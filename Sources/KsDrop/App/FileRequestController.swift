@@ -3,39 +3,79 @@ import Observation
 
 @MainActor @Observable
 final class FileRequestController {
-    static let pageOrigin = "https://ksdrop-request.kazimshah39.workers.dev"
-    static let page = URL(string: pageOrigin + "/")!
-    static let protectionKey = "fileRequestAutomaticSetup"
-
     enum Status: Equatable {
-        case waiting, expired, unavailable, tooLarge, received(ReceivedRequestFile)
-        var label: String {
+        case unchecked, waiting, expired, unavailable, tooLarge(Int), received([Int: ReceivedRequestFile], blocked: Int)
+
+        var files: [Int: ReceivedRequestFile] {
+            if case .received(let files, _) = self { return files }
+            return [:]
+        }
+
+        func label(limit: Int) -> String {
             switch self {
-            case .waiting: "Waiting"
-            case .expired: "Expired"
-            case .unavailable: "No longer in R2"
-            case .tooLarge: "Not within download limit"
-            case .received(let file): file.filename
+            case .unchecked: "Not checked for files yet"
+            case .waiting: "No files found"
+            case .expired: "Link expired"
+            case .unavailable: "Previously received files are gone"
+            case .tooLarge(let count): count == 1 ? "File exceeds the download limit" : "\(count) files exceed the download limit"
+            case .received(let files, let blocked):
+                blocked == 0 ? "\(files.count) of \(limit) received" : "\(files.count) ready to download · \(blocked) over the size limit"
             }
+        }
+    }
+
+    func displayStatus(for entry: FileRequestJournal.Entry, now: Date) -> Status {
+        switch statuses[entry.id] {
+        case nil: entry.request.hasExpired(at: now) ? .expired : .unchecked
+        case .waiting: entry.request.hasExpired(at: now) ? .expired : .waiting
+        case .some(let status): status
+        }
+    }
+
+    struct RequestGroups {
+        let recent: [FileRequestJournal.Entry]
+        let expired: [FileRequestJournal.Entry]
+
+        init(entries: [FileRequestJournal.Entry], statuses: [UUID: Status], now: Date) {
+            var recent: [FileRequestJournal.Entry] = []
+            var expired: [FileRequestJournal.Entry] = []
+            for entry in entries {
+                let hasDownload: Bool
+                if case .received = statuses[entry.id] { hasDownload = true }
+                else { hasDownload = false }
+                if entry.request.hasExpired(at: now) && !hasDownload { expired.append(entry) }
+                else { recent.append(entry) }
+            }
+            self.recent = recent
+            self.expired = expired
         }
     }
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let journalURL: URL
     @ObservationIgnored private let loadConnection: () throws -> SavedR2Connection?
+    @ObservationIgnored private let saveIntakes: ([String: PrivateIntake]) throws -> Void
+    @ObservationIgnored private let publish: (SavedR2Connection, EncryptedRequestLink) async throws -> Void
     @ObservationIgnored private let copy: (String) -> Void
     private var journal = FileRequestJournal()
-    private var protectedConnection: R2Connection?
+    private var intakes: [String: PrivateIntake] = [:]
+    private(set) var intakeError: String?
     private(set) var working: UUID?
-    private(set) var error: String?
+    private(set) var isCreating = false
     private(set) var loadError: String?
     private(set) var statuses: [UUID: Status] = [:]
-    private(set) var copyFeedback: String?
+    let feedback = WorkspaceStatusSlot()
     var duration: Int = 3_600 { didSet { defaults.set(duration, forKey: "fileRequestDuration") } }
     var megabytes: Int = 25 { didSet { defaults.set(megabytes, forKey: "fileRequestMegabytes") } }
+    var fileCount: Int = 1 { didSet { defaults.set(fileCount, forKey: "fileRequestFileCount") } }
 
     init(defaults: UserDefaults = .standard, journalURL: URL = FileRequestJournal.file,
          loadConnection: @escaping () throws -> SavedR2Connection? = R2Keychain.load,
+         loadIntakes: () throws -> [String: PrivateIntake] = R2Keychain.loadIntakes,
+         saveIntakes: @escaping ([String: PrivateIntake]) throws -> Void = R2Keychain.saveIntakes,
+         publish: @escaping (SavedR2Connection, EncryptedRequestLink) async throws -> Void = {
+             try await R2Uploader($0).publishRequestRecord($1)
+         },
          copy: @escaping (String) -> Void = { value in
              let board = NSPasteboard.general
              board.clearContents()
@@ -44,90 +84,175 @@ final class FileRequestController {
         self.defaults = defaults
         self.journalURL = journalURL
         self.loadConnection = loadConnection
+        self.saveIntakes = saveIntakes
+        self.publish = publish
         self.copy = copy
-        if let data = defaults.data(forKey: Self.protectionKey) {
-            protectedConnection = try? JSONDecoder().decode(R2Connection.self, from: data)
-        }
+        do { intakes = try loadIntakes() }
+        catch { intakeError = "Couldn’t read File Requests credentials in Keychain. No existing settings were changed." }
         let seconds = defaults.integer(forKey: "fileRequestDuration")
         if FileRequest.durations.contains(seconds) { duration = seconds }
         let mb = defaults.integer(forKey: "fileRequestMegabytes")
         if FileRequest.sizes.contains(mb) { megabytes = mb }
+        let count = defaults.integer(forKey: "fileRequestFileCount")
+        if FileRequest.fileCounts.contains(count) { fileCount = count }
         do { journal = try FileRequestJournal.load(from: journalURL) }
         catch { loadError = "Couldn’t read saved file requests. The existing file was left unchanged." }
     }
 
-    func available(for connection: R2Connection?) -> Bool {
-        connection != nil && connection == protectedConnection && loadError == nil
+    func available(for connection: R2Connection?) -> Bool { activeStorage(for: connection) != nil }
+
+    func isIntakeBucket(_ name: String, in account: String) -> Bool {
+        intakes[account]?.storage.connection.bucket == name
+    }
+
+    func privateIntake(for connection: R2Connection?) -> PrivateIntake? {
+        guard let account = connection?.accountID, let intake = intakes[account],
+              intake.storage.connection.accountID == account, intake.storage.connection.domain == nil,
+              intake.storage.connection.bucket != connection?.bucket else { return nil }
+        return intake
+    }
+
+    func pausePrivateIntake(for connection: R2Connection) throws {
+        guard var intake = privateIntake(for: connection), intake.verified else { return }
+        intake.verified = false
+        // Fail closed for this process too if a Keychain write fails.
+        intakes[connection.accountID] = intake
+        try saveIntakes(intakes)
+    }
+
+    func invalidateSenderPage(for connection: R2Connection) throws {
+        guard var intake = repairableIntake(for: connection), intake.senderPage != nil else { return }
+        intake.senderPage = nil
+        intakes[connection.accountID] = intake
+        try saveIntakes(intakes)
+    }
+
+    func installPrivateIntake(_ storage: SavedR2Connection, for connection: R2Connection, page: URL) throws {
+        guard let origin = connection.domain, intakeError == nil, storage.connection.accountID == connection.accountID,
+              storage.connection.domain == nil, storage.connection.bucket != connection.bucket,
+              page == (try? connection.publicURL(for: RequestPage.key)) else {
+            throw SetupIssue("Can’t save this File Requests bucket for the current account.")
+        }
+        var updated = intakes
+        updated[connection.accountID] = .init(storage: storage, verified: true, verifiedOrigin: origin, senderPage: page, senderBucket: connection.bucket)
+        try saveIntakes(updated)
+        intakes = updated
     }
 
     func entries(for connection: R2Connection?) -> [FileRequestJournal.Entry] {
-        journal.entries.filter { $0.matches(connection) }
+        let intake = privateIntake(for: connection)?.storage.connection
+        return journal.entries.filter { $0.matches(connection) || $0.matches(intake) }
     }
 
-    func clearSetup() {
-        protectedConnection = nil
-        defaults.removeObject(forKey: Self.protectionKey)
-        copyFeedback = nil
-        error = nil
+    func canCopy(_ entry: FileRequestJournal.Entry, for connection: R2Connection) -> Bool {
+        guard !entry.request.isExpired, let storage = activeStorage(for: connection), entry.matches(storage) else { return false }
+        return entry.keyID == storage.accessKeyID && entry.pageURL != nil
     }
 
-    func recordAutomaticSetup(_ connection: R2Connection, encoded: Data) {
-        defaults.set(encoded, forKey: Self.protectionKey)
-        protectedConnection = connection
-        copyFeedback = nil
-        error = nil
+    func canCopyPage(_ entry: FileRequestJournal.Entry, for connection: R2Connection) -> Bool {
+        guard canCopy(entry, for: connection), let page = entry.pageURL,
+              var parts = URLComponents(url: page, resolvingAgainstBaseURL: false),
+              let fragment = parts.percentEncodedFragment, EncryptedRequestLink.isValidFragment(fragment) else { return false }
+        parts.fragment = nil
+        return parts.url == privateIntake(for: connection)?.senderPage
     }
 
-    func create(using connection: R2Connection, title: String = "", duration: Int? = nil, megabytes: Int? = nil) throws {
-        guard available(for: connection) else { throw SetupIssue("Run Cloudflare setup to enable File Requests.") }
-        let request = try FileRequest(title: title, duration: duration ?? self.duration, megabytes: megabytes ?? self.megabytes)
-        let saved = try savedConnection(connection)
-        let upload = try R2Uploader.signFileRequest(request, using: saved)
-        let link = try request.pageLink(site: Self.page, upload: upload)
-        var updated = journal
-        updated.entries.insert(.init(request: request, account: connection.accountID, bucket: connection.bucket,
-                                     keyID: connection.accessKeyID), at: 0)
-        try updated.save(to: journalURL)
-        journal = updated
-        copy(link.absoluteString)
-        copyFeedback = "Request link copied"
-        error = nil
+    func repairableIntake(for connection: R2Connection?) -> PrivateIntake? {
+        guard loadError == nil, intakeError == nil, let connection, let origin = connection.domain,
+              let intake = privateIntake(for: connection), intake.verified, intake.verifiedOrigin == origin,
+              intake.senderBucket == connection.bucket,
+              intake.senderPage == nil || intake.senderPage == (try? connection.publicURL(for: RequestPage.key)) else { return nil }
+        return intake
     }
 
-    func copyLink(_ entry: FileRequestJournal.Entry, connection: R2Connection, command: Bool) {
+    private func activeStorage(for connection: R2Connection?) -> R2Connection? {
+        guard let connection, let intake = repairableIntake(for: connection), let page = intake.senderPage,
+              page == (try? connection.publicURL(for: RequestPage.key)) else { return nil }
+        return intake.storage.connection
+    }
+
+    func create(using connection: R2Connection, title: String = "", duration: Int? = nil, megabytes: Int? = nil, fileCount: Int? = nil) async -> Bool {
+        guard !isCreating, working == nil else { return false }
+        isCreating = true
+        let id = feedback.show(.progress, "Creating request link…")
+        defer { isCreating = false; feedback.finishProgress(id) }
         do {
-            guard available(for: connection), entry.matches(connection), entry.keyID == connection.accessKeyID,
-                  !entry.request.isExpired else { throw SetupIssue("This request has expired or no longer uses the current R2 key.") }
-            let upload = try R2Uploader.signFileRequest(entry.request, using: savedConnection(connection))
-            let text = command ? entry.request.uploadCommand(to: upload)
-                : try entry.request.pageLink(site: Self.page, upload: upload).absoluteString
+            try Task.checkCancellation()
+            guard let storage = activeStorage(for: connection), let page = privateIntake(for: connection)?.senderPage else {
+                throw SetupIssue("File Requests isn’t ready. Open File Requests to check setup.")
+            }
+            let request = try FileRequest(title: title, duration: duration ?? self.duration, megabytes: megabytes ?? self.megabytes,
+                                          fileCount: fileCount ?? self.fileCount)
+            let saved = try savedConnection(storage)
+            let publicStorage = try savedConnection(connection)
+            let uploads = try request.slots.map { try R2Uploader.signFileRequest(request, slot: $0, using: saved) }
+            let link = try EncryptedRequestLink(request: request, uploads: uploads, page: page)
+            try await publish(publicStorage, link)
+            try Task.checkCancellation()
+            guard try loadConnection()?.connection == connection, activeStorage(for: connection) == storage else {
+                throw SetupIssue("The R2 connection changed. Create the link again for the current bucket.")
+            }
+            guard !request.isExpired else { throw SetupIssue("The request expired before it could be copied. Try again.") }
+            var updated = journal
+            updated.entries.insert(.init(request: request, account: storage.accountID, bucket: storage.bucket,
+                                         keyID: storage.accessKeyID, pageURL: link.url), at: 0)
+            do { try updated.save(to: journalURL) }
+            catch { throw SetupIssue("Couldn’t save the request on this Mac. Check free space and try again.") }
+            journal = updated
+            copy(link.url.absoluteString)
+            feedback.showCopied("Request link copied.")
+            return true
+        } catch {
+            show(error, for: id)
+            return false
+        }
+    }
+
+    func copyLink(_ entry: FileRequestJournal.Entry, connection: R2Connection, commandSlot: Int? = nil) {
+        guard !isCreating else { return }
+        do {
+            guard canCopy(entry, for: connection) else { throw SetupIssue("This request has expired or no longer uses a verified R2 connection.") }
+            let text: String
+            if let commandSlot {
+                let upload = try R2Uploader.signFileRequest(entry.request, slot: commandSlot, using: savedConnection(for: entry, publicConnection: connection))
+                text = entry.request.uploadCommand(to: upload)
+            } else {
+                guard canCopyPage(entry, for: connection), let page = entry.pageURL else {
+                    throw SetupIssue("Create a new request for this public bucket address.")
+                }
+                text = page.absoluteString
+            }
             copy(text)
-            copyFeedback = command ? "Upload command copied" : "Request link copied"
-            error = nil
+            feedback.showCopied(commandSlot != nil ? "Upload command copied." : "Request link copied.")
         } catch { show(error) }
     }
 
     func refresh(_ entry: FileRequestJournal.Entry, connection: R2Connection) async {
-        guard working == nil, entry.matches(connection) else { return }
+        guard !isCreating, working == nil else { return }
         working = entry.id
-        error = nil
-        defer { working = nil }
+        let id = feedback.show(.progress, "Checking for received files…")
+        defer { working = nil; feedback.finishProgress(id) }
         do {
-            let received = try await R2Uploader(savedConnection(connection)).receivedFile(for: entry.request)
-            if let received {
-                statuses[entry.id] = (1...Int64(entry.request.maxBytes)).contains(received.bytes) ? .received(received) : .tooLarge
-            } else if let existing = statuses[entry.id], existing == .unavailable || existing == .tooLarge || isReceived(existing) {
+            let received = try await R2Uploader(savedConnection(for: entry, publicConnection: connection)).receivedFiles(for: entry.request)
+            if !received.isEmpty {
+                let files = received.filter { (1...Int64(entry.request.maxBytes)).contains($0.value.bytes) }
+                let blocked = received.count - files.count
+                let status: Status = files.isEmpty ? .tooLarge(blocked) : .received(files, blocked: blocked)
+                statuses[entry.id] = status
+                feedback.update(id, blocked > 0 ? .warning : .success, status.label(limit: entry.request.fileCount) + ".")
+            } else if let existing = statuses[entry.id], existing != .waiting, existing != .expired {
                 statuses[entry.id] = .unavailable
+                feedback.update(id, .warning, "No previously received files remain in R2.")
             } else {
                 statuses[entry.id] = entry.request.isExpired ? .expired : .waiting
+                feedback.update(id, .success, entry.request.isExpired ? "Request expired. No files found." : "No files received yet.")
             }
-        } catch { show(error) }
+        } catch { show(error, for: id) }
     }
 
-    func download(_ entry: FileRequestJournal.Entry, connection: R2Connection) async {
-        guard working == nil, entry.matches(connection), case .received(let file) = statuses[entry.id] else { return }
+    func download(_ entry: FileRequestJournal.Entry, slot: Int, connection: R2Connection) async {
+        guard !isCreating, working == nil, let file = statuses[entry.id]?.files[slot] else { return }
         working = entry.id
-        error = nil
         defer { working = nil }
         let panel = NSSavePanel()
         panel.title = "Save Received File"
@@ -140,27 +265,34 @@ final class FileRequestController {
             }
         }
         guard response == .OK, let url = panel.url else { return }
+        let id = feedback.show(.progress, "Downloading received file…")
+        defer { feedback.finishProgress(id) }
         let hasAccess = url.startAccessingSecurityScopedResource()
         defer { if hasAccess { url.stopAccessingSecurityScopedResource() } }
         do {
-            try await R2Uploader(savedConnection(connection)).saveReceivedFile(for: entry.request, expected: file, to: url)
-        } catch { show(error) }
+            try await R2Uploader(savedConnection(for: entry, publicConnection: connection)).saveReceivedFile(for: entry.request, slot: slot, expected: file, to: url)
+            feedback.update(id, .success, "File saved: \(url.lastPathComponent)")
+        } catch { show(error, for: id) }
     }
 
-    func show(_ error: Error) {
-        if error is CancellationError { return }
-        copyFeedback = nil
-        if let issue = error as? SetupIssue { self.error = issue.message }
-        else if let issue = error as? R2Issue { self.error = issue.localizedDescription }
-        else { self.error = "Couldn’t finish the file request. Check the connection and try again." }
+    func show(_ error: Error, for id: UUID? = nil) {
+        if R2Issue.isCancellation(error) { return }
+        let message: String
+        if let issue = error as? SetupIssue { message = issue.message }
+        else if let issue = error as? R2Issue { message = issue.localizedDescription }
+        else { message = "Couldn’t finish the file request. Check the connection and try again." }
+        if let id { feedback.update(id, .error, message) }
+        else { feedback.show(.error, message) }
     }
 
-    private func isReceived(_ status: Status) -> Bool {
-        if case .received = status { return true }
-        return false
+    private func savedConnection(for entry: FileRequestJournal.Entry, publicConnection: R2Connection) throws -> SavedR2Connection {
+        if let intake = privateIntake(for: publicConnection), entry.matches(intake.storage.connection) { return intake.storage }
+        guard entry.matches(publicConnection) else { throw SetupIssue("The File Requests bucket changed.") }
+        return try savedConnection(publicConnection)
     }
 
     private func savedConnection(_ connection: R2Connection) throws -> SavedR2Connection {
+        if connection.domain == nil, let intake = intakes[connection.accountID], intake.storage.connection == connection { return intake.storage }
         guard let saved = try loadConnection(), saved.connection == connection else {
             throw SetupIssue("The R2 connection changed. Open File Requests and try again.")
         }

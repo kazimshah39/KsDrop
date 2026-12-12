@@ -1,85 +1,128 @@
 import assert from 'node:assert/strict';
+import { createCipheriv, hkdfSync } from 'node:crypto';
 import test from 'node:test';
-import { contentDisposition, parseRequest, uploadFile } from '../public/request.mjs';
+import { readFile } from 'node:fs/promises';
 
+// The Mac embeds this script as-is; export its helpers only in the test runner.
+const source = await readFile(new URL('../public/request.mjs', import.meta.url), 'utf8');
+const { contentDisposition, loadRequest, parseRequest, uploadFile, requestSender } = await import(
+  'data:text/javascript;base64,' + Buffer.from(source + '\nexport { contentDisposition, loadRequest, parseRequest, uploadFile, requestSender };').toString('base64')
+);
 const SIGNED_AT = Date.UTC(2026, 4, 3, 0, 0, 0) / 1000;
 const NOW = SIGNED_AT + 60;
 const EXPIRES_AT = SIGNED_AT + 900;
-const PATH = 'https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com/test-bucket/_ksdrop-incoming/12345678-1234-4abc-8def-1234567890ab';
-const QUERY = new URLSearchParams({
+const ACCOUNT = '0123456789abcdef0123456789abcdef';
+const BUCKET = 'test-bucket';
+const PATH = 'https://' + ACCOUNT + '.r2.cloudflarestorage.com/' + BUCKET + '/_ksdrop-incoming/12345678-1234-4abc-8def-1234567890ab';
+const query = (signature) => new URLSearchParams({
   'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
-  'X-Amz-Credential': 'example/20260503/auto/s3/aws4_request',
+  'X-Amz-Credential': 'aa'.repeat(16) + '/20260503/auto/s3/aws4_request',
   'X-Amz-Date': '20260503T000000Z',
   'X-Amz-Expires': '900',
   'X-Amz-SignedHeaders': 'content-type;host;if-none-match',
-  'X-Amz-Signature': 'ab'.repeat(32),
-}).toString();
-const URL_STRING = PATH + '?' + QUERY;
-const payload = { v: 1, url: URL_STRING, expiresAt: EXPIRES_AT, maxBytes: 100_000_000 };
-const fragment = (obj) => '#' + Buffer.from(JSON.stringify(obj)).toString('base64url');
-const parse = (overrides) => parseRequest(fragment({ ...payload, ...overrides }), NOW);
+  'X-Amz-Signature': signature,
+});
+const URL_STRING = PATH + '/1?' + query('ab'.repeat(32));
+const packet = (count = 1, title = '') => {
+  const head = Buffer.alloc(39 + 32 * count);
+  head[0] = 3;
+  head[1] = 3;
+  head[2] = count;
+  head.writeUInt32BE(SIGNED_AT, 3);
+  Buffer.from('1234567812344abc8def1234567890ab', 'hex').copy(head, 7);
+  head.fill(0xaa, 23, 39);
+  for (let slot = 0; slot < count; slot++) head.fill(0xab + slot, 39 + 32 * slot, 71 + 32 * slot);
+  return Buffer.concat([head, Buffer.from(title)]);
+};
+const secret = Buffer.from(Array.from({ length: 16 }, (_, i) => i));
+const fragment = '#' + secret.toString('base64url');
+const recordPath = '/_ksdrop-requests-v3/7osSb5rtmayD_pRzEP7-VA';
+function seal(payload) {
+  const nonce = Buffer.alloc(12, 4);
+  const key = hkdfSync('sha256', secret, Buffer.alloc(0), 'ksdrop-request-v3:encryption', 16);
+  const cipher = createCipheriv('aes-128-gcm', key, nonce);
+  return Buffer.concat([nonce, cipher.update(payload), cipher.final(), cipher.getAuthTag()]);
+}
 
-test('decodes v1 UTF-8 and returns the original signed URL byte for byte', () => {
-  const url = URL_STRING.replaceAll('%2F', '%2f') + '&X-Amz-Content-Sha256=UNSIGNED-PAYLOAD&x-id=PutObject&X-Amz-Security-Token=abc%2B%2F%3D';
-  const title = 'Dépôt 📎';
-  assert.deepEqual(parse({ title, url }), { kind: 'ready', url, title, expiresAt: EXPIRES_AT, maxBytes: 100_000_000 });
-  assert.equal(parse({}).title, '');
-  assert.equal(parse({ title: '' }).title, '');
+test('fetches only the derived path and rebuilds the signed slots', async () => {
+  const title = 'Dépôt 📎 </script>';
+  let reads = 0;
+  const request = await loadRequest(fragment, ACCOUNT, BUCKET, async (path, options) => {
+    reads++;
+    assert.equal(path, recordPath);
+    assert.equal(options.credentials, 'omit');
+    assert.equal(options.redirect, 'error');
+    assert.equal(options.cache, 'no-store');
+    return new Response(seal(packet(2, title)));
+  }, () => NOW);
+  assert.equal(reads, 1);
+  assert.deepEqual(request, {
+    kind: 'ready', slots: [URL_STRING, PATH + '/2?' + query('ac'.repeat(32))], title, expiresAt: EXPIRES_AT, maxBytes: 100_000_000,
+  });
+  assert.equal(parseRequest(packet(20, 'a'.repeat(320)), ACCOUNT, BUCKET, NOW).slots.length, 20);
 });
 
-test('rejects malformed, oversized, or non-canonical fragments and fields', () => {
-  const valid = fragment(payload);
-  for (const hash of ['', valid.slice(1), valid + '=', '#A', '#AB', '#_' + 'a'.repeat(8192), '#77', '#_w', fragment('not an object')]) {
-    assert.equal(parseRequest(hash, NOW).kind, 'invalid');
+test('does not fetch invalid fragments; rejects missing, tampered, and oversized records', async () => {
+  let reads = 0;
+  for (const malformed of ['', '#invalid', fragment + '=', fragment.slice(0, -1) + 'x']) {
+    assert.equal((await loadRequest(malformed, ACCOUNT, BUCKET, () => { reads++; })).kind, 'invalid');
   }
-  for (const bad of [
-    { v: 2 }, { v: '1' }, { title: null }, { title: 'a'.repeat(513) }, { expiresAt: -1 },
-    { expiresAt: String(EXPIRES_AT) }, { expiresAt: EXPIRES_AT + 0.5 }, { maxBytes: 0 },
-    { maxBytes: 100_000_001 }, { maxBytes: '1' }, { maxBytes: 1.1 }, { url: null },
-    { url: URL_STRING + 'x'.repeat(4096) },
-  ]) {
-    assert.equal(parse(bad).kind, 'invalid', JSON.stringify(bad).slice(0, 100));
+  assert.equal(reads, 0);
+  const tampered = seal(packet()); tampered[12] ^= 1;
+  for (const record of [tampered, packet(), new Uint8Array(2048), new Uint8Array(0)]) {
+    assert.equal((await loadRequest(fragment, ACCOUNT, BUCKET, () => new Response(record), () => NOW)).kind, 'invalid');
   }
+  for (const [status, kind] of [[404, 'invalid'], [500, 'unavailable']]) {
+    assert.equal((await loadRequest(fragment, ACCOUNT, BUCKET, () => new Response(null, { status }))).kind, kind);
+  }
+  const expired = await loadRequest(fragment, ACCOUNT, BUCKET, () => new Response(seal(packet())), () => EXPIRES_AT);
+  assert.equal(expired.kind, 'expired');
 });
 
-test('rejects alternate destinations and non-canonical raw paths', () => {
-  for (const url of [
-    URL_STRING.replace('https://', 'http://'), URL_STRING.replace('https://', 'https://@'),
-    URL_STRING.replace('https://', 'https://user:pass@'), URL_STRING.replace('.com/', '.com:443/'),
-    URL_STRING.replace('.com/', '.com.evil.test/'), URL_STRING.replace('.com/', '.com./'),
-    URL_STRING.replace('0123', '%30123'), URL_STRING.replace('0123456', 'F123456'),
-    URL_STRING.replace('test-bucket', 'invalid.bucket'), URL_STRING.replace('test-bucket', 'test-bucket/..'),
-    URL_STRING.replace('test-bucket/', 'test-bucket%2F'), URL_STRING.replace('test-bucket/', 'test-bucket\\'),
-    URL_STRING.replace('_ksdrop-incoming', 'incoming'), URL_STRING.replace('4abc', '4aBC'),
-    URL_STRING + '#', URL_STRING + '\n', URL_STRING + '#inner',
-  ]) {
-    assert.equal(parse({ url }).kind, 'invalid', url);
+test('rejects invalid packet versions, counts, title lengths, and targets', () => {
+  const version = packet(); version[0] = 2;
+  const options = packet(); options[1] = 12;
+  const short = packet(); short[2] = 2;
+  for (const bytes of [Buffer.alloc(0), version, options, short,
+    packet(0), packet(21), packet(1, Buffer.from([0xff])), packet(1, 'a'.repeat(321))]) {
+    assert.equal(parseRequest(bytes, ACCOUNT, BUCKET, NOW).kind, 'invalid');
   }
+  for (const bucket of ['../test', 'test%2Fother', 'test.bucket', '']) {
+    assert.equal(parseRequest(packet(), ACCOUNT, bucket, NOW).kind, 'invalid');
+  }
+  assert.equal(parseRequest(packet(), ACCOUNT + '.other.test', BUCKET, NOW).kind, 'invalid');
 });
 
-test('checks SigV4 parameters, rejecting duplicates, unexpected operations and missing bindings', () => {
-  for (const query of [
-    '', QUERY + '&X-Amz-Expires=900', QUERY + '&uploadId=123', QUERY + '&x-id=GetObject',
-    QUERY + '&X-Amz-Security-Token=%ZZ', QUERY + '&X-Amz-Security-Token=abc%0A',
-    QUERY.replace('AWS4-HMAC-SHA256', 'other'), QUERY.replace('T000000Z', 'T999999Z'),
-    QUERY.replaceAll('20260503', '20260231'), QUERY.replace('example%2F20260503', 'example%2F20260504'),
-    QUERY.replace('Expires=900', 'Expires=604801'), QUERY.replace('Expires=900', 'Expires=0'),
-    QUERY.replace('content-type%3Bhost%3Bif-none-match', 'content-type%3Bhost'),
-    QUERY.replace('content-type%3Bhost%3Bif-none-match', 'content-type%3Bif-none-match'),
-    QUERY.replace('content-type%3Bhost%3Bif-none-match', 'host%3Bif-none-match'),
-    QUERY.replace('if-none-match', 'host'), QUERY.replace('if-none-match', 'x-if-none-match'),
-    QUERY.replace('Signature=ab', 'Signature=nonce'),
-  ]) {
-    assert.equal(parse({ url: PATH + '?' + query }).kind, 'invalid', query);
-  }
+test('uses the original signing deadline', () => {
+  assert.equal(parseRequest(packet(), ACCOUNT, BUCKET, EXPIRES_AT - 1).kind, 'ready');
+  assert.equal(parseRequest(packet(), ACCOUNT, BUCKET, EXPIRES_AT).kind, 'expired');
 });
 
-test('expires at the earlier of the payload deadline and the signed URL deadline', () => {
-  assert.equal(parse({ expiresAt: NOW }).kind, 'expired');
-  assert.equal(parse({ expiresAt: NOW + 1 }).expiresAt, NOW + 1);
-  assert.equal(parse({ expiresAt: EXPIRES_AT + 100 }).expiresAt, EXPIRES_AT);
-  assert.equal(parse({ url: URL_STRING.replace('Expires=900', 'Expires=60') }).kind, 'expired');
-  assert.equal(parseRequest(fragment(payload), EXPIRES_AT).kind, 'expired');
+test('batches skip occupied slots, resume after a per-file rejection, and stop at capacity', async () => {
+  const request = { expiresAt: EXPIRES_AT, slots: ['1', '2', '3'] };
+  const outcomes = ['used', 'sent', 'too-large', 'sent'];
+  const calls = [];
+  const sender = requestSender(request, async (slot, file) => {
+    calls.push([slot, file]);
+    return outcomes.shift();
+  }, () => NOW);
+  assert.deepEqual(await sender.send(['a', 'b']), { sent: 1, result: 'too-large' });
+  assert.equal(sender.remaining, 1);
+  assert.deepEqual(await sender.send(['c', 'd']), { sent: 1, result: 'full' });
+  assert.deepEqual(calls, [['1', 'a'], ['2', 'a'], ['3', 'b'], ['3', 'c']]);
+});
+
+test('does not try a second slot on uncertain outcome, expiry, or a changed link', async () => {
+  let now = NOW;
+  const request = { expiresAt: EXPIRES_AT, slots: ['1', '2'] };
+  let calls = 0;
+  const sender = requestSender(request, async () => { calls++; return 'network'; }, () => now);
+  assert.deepEqual(await sender.send(['a', 'b']), { sent: 0, result: 'network' });
+  assert.deepEqual(await sender.send(['b'], undefined, () => false), { sent: 0, result: 'changed' });
+  now = EXPIRES_AT;
+  assert.deepEqual(await sender.send(['b']), { sent: 0, result: 'expired' });
+  assert.equal(calls, 1);
+  assert.equal(sender.remaining, 2);
 });
 
 test('encodes a safe RFC 5987 filename header without changing Unicode spelling', () => {

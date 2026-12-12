@@ -6,10 +6,10 @@
 <body>
 <main>
   <h1>KsDrop for macOS</h1>
-  <p>KsDrop uploads files from your Mac to your Cloudflare R2 bucket and copies a direct public link. File Requests let someone send you one file without a Cloudflare account.</p>
+  <p>KsDrop uploads files from your Mac to your Cloudflare R2 bucket and copies a direct public link. File Requests let someone send you files without a Cloudflare account.</p>
   <p><a href="https://github.com/kazimshah39/KsDrop">Source code and documentation</a></p>
   <h2 id="privacy">Cloudflare access and privacy</h2>
-  <p>Cloudflare sign-in lets KsDrop find your buckets, create a key for the selected bucket, and set up that bucket’s browser upload and privacy rules. KsDrop discards management access after setup and stores the bucket key in your Mac’s Keychain. Files travel directly between your device and Cloudflare R2, not through a KsDrop server. KsDrop keeps upload history on your Mac and does not collect telemetry.</p>
+  <p>Cloudflare sign-in lets KsDrop find your buckets, create bucket-only keys, and set up private intake for File Requests. KsDrop reuses your Cloudflare sign-in for settings. If Cloudflare issues a refresh token, KsDrop keeps it on this Mac in Keychain. Bucket-only keys are stored separately in Keychain. You can forget the settings sign-in without removing your bucket keys. The shared File Request page is stored in your public R2 bucket. Each short request link unlocks an encrypted record in your public bucket with time-limited upload permission for its file slots. Received files are stored in your private bucket. Files travel directly between your device and Cloudflare R2. KsDrop keeps upload history on your Mac and does not collect telemetry.</p>
   <p><a href="https://github.com/kazimshah39/KsDrop/issues">Get support</a></p>
 </main>
 </body>

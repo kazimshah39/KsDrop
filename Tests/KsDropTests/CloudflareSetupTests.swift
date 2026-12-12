@@ -21,37 +21,157 @@ final class CloudflareSetupTests: XCTestCase {
         }
     }
 
-    @MainActor func testProvisionAddsOnlyScopedRulesAndSavesAfterBothChecks() async throws {
-        let origin = FileRequestController.pageOrigin
-        let box = FixtureBox(verified: true)
+    @MainActor func testPrivateIntakeProvisionsOnlyNewBucketAndReusesIt() async throws {
+        let box = FixtureBox(verified: true, hasCustomDomain: false)
         let session = FixtureProtocol.session(box)
         defer { session.invalidateAndCancel(); FixtureProtocol.remove(box) }
-        let setup = CloudflareSetup(accessToken: "fictional-management", session: session, verifyPublicUpload: { saved in
-            XCTAssertEqual(saved.connection.bucket, "fixture-bucket")
-            XCTAssertNotEqual(saved.secret, "fixture-token")
-        }, verifyRequests: { _, observed, hosts in
-            XCTAssertEqual(observed, origin)
-            XCTAssertEqual(Set(hosts), ["files.example.com", "also.example.com"])
+        let attempts = Mutex(0)
+        let pageOrigin = "https://files.example.com"
+        let setup = CloudflareSetup(accessToken: "fixture", session: session, verifyPublicUpload: { _ in
+            XCTFail("Private setup must not probe public uploads")
+        }, verifyRequests: { saved, origin, _ in
+            XCTAssertNil(saved.connection.domain)
+            XCTAssertEqual(origin, pageOrigin)
+            if attempts.withLock({ $0 += 1; return $0 }) == 1 { throw R2Issue.http(403) }
             return .init(privacy: .passed, browserUploads: .passed)
-        }, propagationDelays: [])
-        let selection = try await selected(using: setup)
+        }, propagationDelays: [.zero])
+        let account = CloudflareSetup.Account(id: String(repeating: "a", count: 32), name: "Fixture")
         var saved: SavedR2Connection?
-        try await setup.provision(selection, allowDisableDevelopmentURL: false, existing: nil, origin: origin) { saved = $0 }
-        XCTAssertTrue(saved?.provisionedByKsDrop == true)
-        let entries = box.requests.withLock { $0 }
-        let request = try XCTUnwrap(entries.first { $0.method == "POST" && $0.path.hasSuffix("/tokens") })
-        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
-        let policies = try XCTUnwrap(json["policies"] as? [[String: Any]])
-        XCTAssertEqual(policies.first?["resources"] as? [String: String], ["com.cloudflare.edge.r2.bucket.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_default_fixture-bucket": "*"])
-        let cors = try XCTUnwrap(entries.first { $0.method == "PUT" && $0.path.hasSuffix("/cors") })
-        let rules = try XCTUnwrap((JSONSerialization.jsonObject(with: cors.body) as? [String: Any])?["rules"] as? [[String: Any]])
-        XCTAssertEqual(rules.count, 2)
-        XCTAssertEqual(rules.last?["id"] as? String, "existing-rule")
-        XCTAssertEqual(rules.last?["maxAgeSeconds"] as? Int, 123)
-        let waf = try XCTUnwrap(entries.first { $0.method == "POST" && $0.path.hasSuffix("/rules") })
-        let expression = try XCTUnwrap((JSONSerialization.jsonObject(with: waf.body) as? [String: Any])?["expression"] as? String)
-        XCTAssertTrue(expression.contains("files.example.com") && expression.contains("also.example.com") && expression.contains("/_ksdrop-incoming/"))
-        XCTAssertFalse(entries.contains { $0.method == "DELETE" })
+        try await setup.provisionPrivateIntake(account: account, existing: nil, origin: "https://files.example.com") { saved = $0 }
+        let created = try XCTUnwrap(saved)
+        let bucket = created.connection.bucket
+        XCTAssertEqual(bucket, CloudflareSetup.intakeName(account.id))
+        XCTAssertEqual(created.intakeBucketID, FixtureBox.bucketID)
+        XCTAssertEqual(attempts.withLock { $0 }, 2)
+        try await setup.provisionPrivateIntake(account: account, existing: created, origin: "https://files.example.com") {
+            XCTAssertEqual($0.connection, created.connection)
+        }
+        // Simulate a fresh Mac with no Keychain record.
+        try await setup.provisionPrivateIntake(account: account, existing: nil, origin: pageOrigin) {
+            XCTAssertEqual($0.connection.bucket, bucket)
+            XCTAssertEqual($0.intakeBucketID, created.intakeBucketID)
+        }
+        let requests = box.requests.withLock { $0 }
+        XCTAssertEqual(requests.filter { $0.method == "POST" && $0.path.hasSuffix("/buckets") }.count, 1)
+        XCTAssertEqual(requests.filter { $0.method == "POST" && $0.path.hasSuffix("/tokens") }.count, 2)
+        XCTAssertEqual(requests.filter { $0.method == "PUT" && $0.path.hasSuffix("/cors") }.count, 1)
+        let token = try XCTUnwrap(requests.first { $0.method == "POST" && $0.path.hasSuffix("/tokens") })
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: token.body) as? [String: Any])
+        let policies = try XCTUnwrap(payload["policies"] as? [[String: Any]])
+        XCTAssertEqual(policies.first?["resources"] as? [String: String], ["com.cloudflare.edge.r2.bucket.\(account.id)_default_\(bucket)": "*"])
+        XCTAssertTrue(requests.contains { $0.method == "PUT" && $0.path.hasSuffix("/\(bucket)/cors") })
+        XCTAssertFalse(requests.contains { $0.path.contains("/zones/") || $0.path.contains("/fixture-bucket/") || $0.method == "DELETE" })
+    }
+
+    @MainActor func testManagedPublicBucketCreatesOnceAndRecoversWithoutChangingRules() async throws {
+        let box = FixtureBox(verified: true, hasCustomDomain: false)
+        let session = FixtureProtocol.session(box)
+        defer { session.invalidateAndCancel(); FixtureProtocol.remove(box) }
+        let setup = CloudflareSetup(accessToken: "fixture", session: session, verifyPublicUpload: { saved in
+            XCTAssertEqual(saved.connection.domain, "https://\(FixtureBox.managedHost)")
+        }, propagationDelays: [])
+        let account = CloudflareSetup.Account(id: String(repeating: "a", count: 32), name: "Fixture")
+        let name = CloudflareSetup.publicName(account.id)
+        var saved: SavedR2Connection?
+        try await setup.provisionManagedSharing(account: account, existing: nil) { saved = $0 }
+        XCTAssertEqual(saved?.connection.bucket, name)
+        try await setup.provisionManagedSharing(account: account, existing: saved) {
+            XCTAssertEqual($0.connection, saved?.connection)
+        }
+        // A second Mac has no local key; only the bucket-bound record allows reuse.
+        try await setup.provisionManagedSharing(account: account, existing: nil) {
+            XCTAssertEqual($0.connection.bucket, name)
+        }
+        let writes = box.requests.withLock { $0.filter { $0.method != "GET" } }
+        XCTAssertEqual(writes.filter { $0.path.hasSuffix("/buckets") }.count, 1)
+        XCTAssertEqual(writes.filter { $0.path.hasSuffix("/\(name)/cors") }.count, 1)
+        XCTAssertEqual(writes.filter { $0.path.hasSuffix("/\(name)/domains/managed") }.count, 1)
+        XCTAssertEqual(writes.filter { $0.path.hasSuffix("/tokens") }.count, 2)
+        XCTAssertEqual(writes.count, 5)
+
+        box.managedEnabled.withLock { $0 = false }
+        box.requests.withLock { $0 = [] }
+        do { _ = try await setup.prepareManagedSharing(account: account, bucket: .init(name: name)); XCTFail("Must not re-enable an existing bucket") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("is off")) }
+        XCTAssertTrue(box.requests.withLock { $0.allSatisfy { $0.method == "GET" } })
+        box.managedEnabled.withLock { $0 = true }
+        box.bucketID.withLock { $0 = String(repeating: "e", count: 32) }
+        do { _ = try await setup.prepareManagedSharing(account: account, bucket: .init(name: name)); XCTFail("Copied marker must not authorize a replacement bucket") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("wasn’t verified")) }
+        XCTAssertTrue(box.requests.withLock { $0.allSatisfy { $0.method == "GET" } })
+    }
+
+    func testManagedPublicNameCollisionDoesNotWriteAnything() async throws {
+        let box = FixtureBox(verified: false, hasCustomDomain: false)
+        let session = FixtureProtocol.session(box)
+        defer { session.invalidateAndCancel(); FixtureProtocol.remove(box) }
+        let setup = CloudflareSetup(accessToken: "fixture", session: session)
+        let account = CloudflareSetup.Account(id: String(repeating: "a", count: 32), name: "Fixture")
+        let name = CloudflareSetup.publicName(account.id)
+        box.intake.withLock { $0 = name }
+        do { _ = try await setup.prepareManagedSharing(account: account, bucket: .init(name: name)); XCTFail("Do not adopt a matching name") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("wasn’t verified")) }
+        XCTAssertTrue(box.requests.withLock { $0.allSatisfy { $0.method == "GET" } })
+    }
+
+    func testLiveManagedPublicBucket() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["KSDROP_PUBLIC_BUCKET_LIVE"] == "1" else { throw XCTSkip("No disposable public bucket configured.") }
+        let accountID = try XCTUnwrap(env["KSDROP_PUBLIC_BUCKET_ACCOUNT"])
+        let name = try XCTUnwrap(env["KSDROP_PUBLIC_BUCKET_FIXTURE"])
+        let token = try XCTUnwrap(env["KSDROP_PUBLIC_BUCKET_TOKEN"])
+        guard name.hasPrefix("ksdrop-public-qa-") else { throw SetupIssue("Use a disposable fixture bucket.") }
+        let account = CloudflareSetup.Account(id: accountID, name: "QA")
+        let setup = CloudflareSetup(accessToken: token)
+        let bucket = CloudflareSetup.Bucket(name: name)
+        let created = try await setup.prepareManagedSharing(account: account, bucket: bucket)
+        XCTAssertTrue(R2Connection.isManagedHost(created.host))
+        let recovered = try await setup.prepareManagedSharing(account: account, bucket: bucket)
+        XCTAssertEqual(recovered.id, created.id)
+        XCTAssertEqual(recovered.host, created.host)
+        // The shell harness removes the fixture; no production bucket is used.
+    }
+
+    @MainActor func testProvisionSharingWithOnlyManagedAddressDoesNotChangePolicies() async throws {
+        let box = FixtureBox(verified: false, hasCustomDomain: false)
+        let session = FixtureProtocol.session(box)
+        defer { session.invalidateAndCancel(); FixtureProtocol.remove(box) }
+        let probed = Mutex(false)
+        let setup = CloudflareSetup(accessToken: "fictional-management", session: session, verifyPublicUpload: { saved in
+            XCTAssertEqual(saved.connection.domain, "https://\(FixtureBox.managedHost)")
+            probed.withLock { $0 = true }
+        }, verifyRequests: { _, _, _ in
+            XCTFail("Sharing must not configure or probe File Requests")
+            throw SetupIssue("Unexpected privacy check")
+        }, propagationDelays: [])
+        let account = CloudflareSetup.Account(id: String(repeating: "a", count: 32), name: "Fixture")
+        let bucket = CloudflareSetup.Bucket(name: "fixture-bucket")
+        let domains = try await setup.domains(account: account, bucket: bucket)
+        XCTAssertTrue(domains.isEmpty)
+        let managed = try await setup.managedDomain(account: account, bucket: bucket)
+        let host = try XCTUnwrap(managed.publicHost)
+        var saved: SavedR2Connection?
+        try await setup.provisionSharing(account: account, bucket: bucket, host: host, existing: nil) { connection in
+            XCTAssertTrue(probed.withLock { $0 })
+            saved = connection
+        }
+        XCTAssertEqual(saved?.connection.domain, "https://\(host)")
+        XCTAssertEqual(box.requests.withLock { $0.filter { $0.method != "GET" }.map(\.path) }, ["/client/v4/accounts/\(account.id)/tokens"])
+    }
+
+    @MainActor func testDisabledManagedAddressCannotBeSelectedForSharing() async throws {
+        let box = FixtureBox(verified: true, hasCustomDomain: false)
+        let session = FixtureProtocol.session(box)
+        defer { session.invalidateAndCancel(); FixtureProtocol.remove(box) }
+        let setup = CloudflareSetup(accessToken: "fictional-management", session: session)
+        let account = CloudflareSetup.Account(id: String(repeating: "a", count: 32), name: "Fixture")
+        do {
+            try await setup.provisionSharing(account: account, bucket: .init(name: "fixture-bucket"), host: FixtureBox.managedHost, existing: nil) { _ in
+                XCTFail("Must not save a disabled address")
+            }
+            XCTFail("Expected the disabled address to fail")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("no longer available")) }
+        XCTAssertTrue(box.requests.withLock { $0.allSatisfy { $0.method == "GET" } })
     }
 
     func testPendingCertificateStillRequiresActiveDomainOwnership() throws {
@@ -72,75 +192,122 @@ final class CloudflareSetupTests: XCTestCase {
         XCTAssertEqual(merged.compactMap { $0["id"] as? String }, ["KsDrop File Requests", "other"])
     }
 
-    @MainActor func testRetriesNewCredentialAndProtectionBeforeSaving() async throws {
-        let box = FixtureBox(verified: true)
+    @MainActor func testFailedPrivacyVerificationRevokesNewKeyButKeepsRecoverableBucket() async throws {
+        let box = FixtureBox(verified: true, hasCustomDomain: false)
         let session = FixtureProtocol.session(box)
         defer { session.invalidateAndCancel(); FixtureProtocol.remove(box) }
-        let attempts = Mutex((uploads: 0, privacy: 0))
-        let setup = CloudflareSetup(accessToken: "fictional-management", session: session, verifyPublicUpload: { _ in
-            let count = attempts.withLock { $0.uploads += 1; return $0.uploads }
-            if count == 1 { throw R2Issue.http(403) }
-        }, verifyRequests: { _, _, _ in
-            let count = attempts.withLock { $0.privacy += 1; return $0.privacy }
-            return .init(privacy: count == 1 ? .needsAttention("Rule not applied yet") : .passed, browserUploads: .passed)
-        }, propagationDelays: [.zero])
-        let selection = try await selected(using: setup)
-        var saved = false
-        try await setup.provision(selection, allowDisableDevelopmentURL: false, existing: nil, origin: FileRequestController.pageOrigin) { _ in saved = true }
-        XCTAssertTrue(saved)
-        let counts = attempts.withLock { $0 }
-        XCTAssertEqual(counts.uploads, 2)
-        XCTAssertEqual(counts.privacy, 2)
-    }
-
-    @MainActor func testPublicDevelopmentURLRequiresApprovalBeforeAnyWrite() async throws {
-        let box = FixtureBox(verified: false)
-        let session = FixtureProtocol.session(box)
-        defer { session.invalidateAndCancel(); FixtureProtocol.remove(box) }
-        let setup = CloudflareSetup(accessToken: "fictional-management", session: session)
-        let selection = try await selected(using: setup)
-        do {
-            try await setup.provision(selection, allowDisableDevelopmentURL: false, existing: nil, origin: FileRequestController.pageOrigin) { _ in
-                XCTFail("Must not save without approval")
-            }
-            XCTFail("Approval is required")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("r2.dev")) }
-        XCTAssertTrue(box.requests.withLock { $0.allSatisfy { $0.method == "GET" } })
-    }
-
-    @MainActor func testProvisionDoesNotSaveWhenPrivacyFailsAndRevokesNewKey() async throws {
-        let box = FixtureBox(verified: true)
-        let session = FixtureProtocol.session(box)
-        defer { session.invalidateAndCancel(); FixtureProtocol.remove(box) }
-        let setup = CloudflareSetup(accessToken: "fictional-management", session: session, verifyPublicUpload: { _ in }, verifyRequests: { _, _, _ in
+        let setup = CloudflareSetup(accessToken: "fixture", session: session, verifyRequests: { _, _, _ in
             .init(privacy: .needsAttention("Not private"), browserUploads: .passed)
         }, propagationDelays: [])
-        let selection = try await selected(using: setup)
+        let account = CloudflareSetup.Account(id: String(repeating: "a", count: 32), name: "Fixture")
         do {
-            try await setup.provision(selection, allowDisableDevelopmentURL: false, existing: nil, origin: FileRequestController.pageOrigin) { _ in
-                XCTFail("No connection should be saved if incoming files are public")
+            try await setup.provisionPrivateIntake(account: account, existing: nil, origin: "https://files.example.com") { _ in
+                XCTFail("Public intake must not be saved")
             }
             XCTFail("Expected a privacy failure")
         } catch { XCTAssertEqual(error.localizedDescription, "Not private") }
-        XCTAssertTrue(box.requests.withLock { $0.contains { $0.method == "DELETE" && $0.path.hasSuffix("/tokens/cccccccccccccccccccccccccccccccc") } })
+        let deletions = box.requests.withLock { $0.filter { $0.method == "DELETE" }.map(\.path) }
+        XCTAssertEqual(deletions.count, 1)
+        XCTAssertTrue(deletions.first?.hasSuffix("/tokens/cccccccccccccccccccccccccccccccc") == true)
+        let retry = CloudflareSetup(accessToken: "fixture", session: session, verifyRequests: { _, _, _ in
+            .init(privacy: .passed, browserUploads: .passed)
+        }, propagationDelays: [])
+        try await retry.provisionPrivateIntake(account: account, existing: nil, origin: "https://files.example.com") {
+            XCTAssertEqual($0.connection.bucket, CloudflareSetup.intakeName(account.id))
+        }
+        XCTAssertEqual(box.requests.withLock { $0.filter { $0.method == "POST" && $0.path.hasSuffix("/buckets") }.count }, 1)
     }
 
-    @MainActor private func selected(using setup: CloudflareSetup) async throws -> CloudflareSetup.Selection {
-        let accounts = try await setup.accounts()
-        let account = try XCTUnwrap(accounts.first)
-        let buckets = try await setup.buckets(account)
-        let bucket = try XCTUnwrap(buckets.first)
-        let domains = try await setup.domains(account: account, bucket: bucket)
-        return .init(account: account, bucket: bucket, domain: try XCTUnwrap(domains.first))
+    @MainActor func testRevokedLocalKeyIsReplacedWithoutRevokingOtherKeys() async throws {
+        let box = FixtureBox(verified: true, hasCustomDomain: false)
+        let session = FixtureProtocol.session(box)
+        defer { session.invalidateAndCancel(); FixtureProtocol.remove(box) }
+        let setup = CloudflareSetup(accessToken: "fixture", session: session, verifyRequests: { saved, _, _ in
+            if saved.connection.accessKeyID == "revoked" { throw R2Issue.http(403) }
+            return .init(privacy: .passed, browserUploads: .passed)
+        }, propagationDelays: [])
+        let account = CloudflareSetup.Account(id: String(repeating: "a", count: 32), name: "Fixture")
+        let origin = "https://files.example.com"
+        var saved: SavedR2Connection?
+        try await setup.provisionPrivateIntake(account: account, existing: nil, origin: origin) { saved = $0 }
+        let created = try XCTUnwrap(saved)
+        let connection = try R2Connection(accountID: account.id, bucket: created.connection.bucket, domain: nil, accessKeyID: "revoked")
+        let old = SavedR2Connection(connection: connection, secret: "fixture", provisionedByKsDrop: true, intakeBucketID: created.intakeBucketID)
+        try await setup.provisionPrivateIntake(account: account, existing: old, origin: origin) {
+            XCTAssertEqual($0.connection, created.connection)
+        }
+        let requests = box.requests.withLock { $0 }
+        XCTAssertEqual(requests.filter { $0.method == "POST" && $0.path.hasSuffix("/tokens") }.count, 2)
+        XCTAssertFalse(requests.contains { $0.method == "DELETE" })
     }
+
+    @MainActor func testReplacedSavedBucketIsNotAdoptedOrModified() async throws {
+        let box = FixtureBox(verified: true, hasCustomDomain: false)
+        let session = FixtureProtocol.session(box)
+        defer { session.invalidateAndCancel(); FixtureProtocol.remove(box) }
+        let setup = CloudflareSetup(accessToken: "fixture", session: session)
+        let account = CloudflareSetup.Account(id: String(repeating: "a", count: 32), name: "Fixture")
+        let connection = try R2Connection(accountID: account.id, bucket: CloudflareSetup.intakeName(account.id), domain: nil, accessKeyID: "old-key")
+        let old = SavedR2Connection(connection: connection, secret: "fixture", provisionedByKsDrop: true, intakeBucketID: String(repeating: "e", count: 32))
+        do {
+            try await setup.provisionPrivateIntake(account: account, existing: old, origin: "https://files.example.com") { _ in
+                XCTFail("An old Keychain record must not authorize a replaced bucket")
+            }
+            XCTFail("Expected bucket ID mismatch")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("replaced")) }
+        XCTAssertTrue(box.requests.withLock { $0.allSatisfy { $0.method == "GET" } })
+    }
+
+    @MainActor func testUnmarkedNameCollisionMakesNoChanges() async throws {
+        let box = FixtureBox(verified: true, hasCustomDomain: false)
+        let session = FixtureProtocol.session(box)
+        defer { session.invalidateAndCancel(); FixtureProtocol.remove(box) }
+        let setup = CloudflareSetup(accessToken: "fixture", session: session)
+        let account = CloudflareSetup.Account(id: String(repeating: "a", count: 32), name: "Fixture")
+        box.intake.withLock { $0 = CloudflareSetup.intakeName(account.id) }
+        do {
+            try await setup.provisionPrivateIntake(account: account, existing: nil, origin: "https://files.example.com") { _ in
+                XCTFail("Do not adopt a bucket because its name matches")
+            }
+            XCTFail("Expected ownership verification to fail")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("couldn’t verify")) }
+        XCTAssertTrue(box.requests.withLock { $0.allSatisfy { $0.method == "GET" } })
+    }
+
+    @MainActor func testRecheckOfPublicIntakeNeverDisablesAccessOrDeletesBucket() async throws {
+        let box = FixtureBox(verified: false, hasCustomDomain: false)
+        let session = FixtureProtocol.session(box)
+        defer { session.invalidateAndCancel(); FixtureProtocol.remove(box) }
+        let setup = CloudflareSetup(accessToken: "fixture", session: session)
+        let account = CloudflareSetup.Account(id: String(repeating: "a", count: 32), name: "Fixture")
+        let connection = try R2Connection(accountID: account.id, bucket: "ksdrop-incoming-fixture", domain: nil, accessKeyID: "key")
+        do {
+            try await setup.provisionPrivateIntake(account: account, existing: .init(connection: connection, secret: "fixture"), origin: "https://files.example.com") { _ in
+                XCTFail("Public intake must not be saved")
+            }
+            XCTFail("Expected the public route to fail")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("public access")) }
+        XCTAssertTrue(box.requests.withLock { $0.allSatisfy { $0.method == "GET" } })
+    }
+
+
 }
 
 private final class FixtureBox: Sendable {
     struct Entry { let method: String; let path: String; let body: Data }
     let id = UUID().uuidString
     let requests = Mutex<[Entry]>([])
-    private let verified: Bool
-    init(verified: Bool) { self.verified = verified }
+    static let managedHost = "pub-0123456789abcdef0123456789abcdef.r2.dev"
+    static let bucketID = "0123456789abcdef0123456789abcdef"
+    let intake = Mutex<String?>(nil)
+    let bucketID = Mutex(FixtureBox.bucketID)
+    private let cors = Mutex(#"{"rules":[{"id":"existing-rule","allowed":{"origins":["https://existing.example.com"],"methods":["GET"]},"maxAgeSeconds":123}]}"#)
+    let managedEnabled: Mutex<Bool>
+    private let hasCustomDomain: Bool
+    init(verified: Bool, hasCustomDomain: Bool = true) {
+        managedEnabled = Mutex(!verified)
+        self.hasCustomDomain = hasCustomDomain
+    }
 
     func respond(_ request: URLRequest) -> (Int, String) {
         let method = request.httpMethod ?? "GET"
@@ -164,18 +331,30 @@ private final class FixtureBox: Sendable {
         case ("GET", let path) where path.hasSuffix("/buckets"):
             result = #"{"buckets":[{"name":"fixture-bucket"}]}"#
         case ("GET", let path) where path.hasSuffix("/domains/custom"):
+            if !hasCustomDomain { result = #"{"domains":[]}"#; break }
             result = #"{"domains":[{"domain":"files.example.com","zoneId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","enabled":true,"status":{"ownership":"active","ssl":"active"}},{"domain":"also.example.com","zoneId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","enabled":true,"status":{"ownership":"active","ssl":"active"}}]}"#
-        case ("GET", let path) where path.hasSuffix("/domains/managed"):
-            result = "{\"enabled\":\(!verified)}"
+        case ("GET", let path) where path.hasSuffix("/domains/managed"), ("PUT", let path) where path.hasSuffix("/domains/managed"):
+            if method == "PUT" { managedEnabled.withLock { $0 = true } }
+            result = "{\"enabled\":\(managedEnabled.withLock { $0 }),\"domain\":\"\(Self.managedHost)\",\"bucketId\":\"\(bucketID.withLock { $0 })\"}"
+        case ("GET", let path) where (path.contains("/buckets/ksdrop-incoming-") || path.contains("/buckets/ksdrop-public-")) && !path.hasSuffix("/cors"):
+            guard let name = intake.withLock({ $0 }), path.hasSuffix("/\(name)") else {
+                return (404, #"{"success":false,"errors":[{"code":10006}]}"#)
+            }
+            result = "{\"name\":\"\(name)\"}"
+        case ("POST", let path) where path.hasSuffix("/buckets"):
+            guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: String], let name = json["name"] else { return (400, "{}") }
+            intake.withLock { $0 = name }
+            result = "{\"name\":\"\(name)\"}"
+        case ("DELETE", let path) where path.contains("/buckets/ksdrop-incoming-"): return (204, "")
         case ("GET", let path) where path.hasSuffix("/permission_groups"):
             result = #"[{"id":"dddddddddddddddddddddddddddddddd","name":"Workers R2 Storage Bucket Item Write"}]"#
         case ("POST", let path) where path.hasSuffix("/tokens"):
             result = #"{"id":"cccccccccccccccccccccccccccccccc","value":"fixture-token"}"#
-        case (_, let path) where path.hasSuffix("/entrypoint") || path.hasSuffix("/rules"):
-            result = #"{"id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","rules":[]}"#
         case ("GET", let path) where path.hasSuffix("/cors"):
-            result = #"{"rules":[{"id":"existing-rule","allowed":{"origins":["https://existing.example.com"],"methods":["GET"]},"maxAgeSeconds":123}]}"#
-        case ("PUT", let path) where path.hasSuffix("/cors"): return (204, "")
+            result = cors.withLock { $0 }
+        case ("PUT", let path) where path.hasSuffix("/cors"):
+            cors.withLock { $0 = String(decoding: body, as: UTF8.self) }
+            return (204, "")
         case ("DELETE", let path) where path.contains("/tokens/"): result = "{}"
         default: return (500, #"{"success":false}"#)
         }

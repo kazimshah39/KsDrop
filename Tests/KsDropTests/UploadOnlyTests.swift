@@ -13,7 +13,7 @@ import XCTest
 final class UploadOnlyTests: XCTestCase {
     private let link = URL(string: "https://files.example.com/ksdrop/test.png")!
 
-    func testConnectionAcceptsOnlyCustomHTTPSHost() throws {
+    func testConnectionRequiresAValidPublicHTTPSHost() throws {
         let connection = try config(domain: " HTTPS://Files.Example.com/ ")
         XCTAssertEqual(connection.domain, "https://files.example.com")
         XCTAssertEqual(connection.endpoint, "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com")
@@ -23,13 +23,14 @@ final class UploadOnlyTests: XCTestCase {
         XCTAssertThrowsError(try R2Connection(accountID: "other.example.com", bucket: "demo", domain: "files.example.com", accessKeyID: "key"))
     }
 
-    func testR2DevelopmentURLIsOnlyAllowedInDebug() throws {
+    func testR2DevelopmentURLSupportsPublicLinksButCannotSignRequests() throws {
         let domain = "pub-0123456789abcdef0123456789abcdef.r2.dev"
-        #if DEBUG
-        XCTAssertEqual(try config(domain: domain).domain, "https://\(domain)")
-        #else
-        XCTAssertThrowsError(try config(domain: domain))
-        #endif
+        let connection = try config(domain: domain)
+        XCTAssertTrue(connection.usesDevelopmentURL)
+        XCTAssertEqual(try connection.publicURL(for: "Photo-a1b2c3d4.jpg").absoluteString, "https://\(domain)/Photo-a1b2c3d4.jpg")
+        XCTAssertThrowsError(try config(domain: "other.r2.dev"))
+        let request = try FileRequest(title: "", duration: 900, megabytes: 10)
+        XCTAssertThrowsError(try R2Uploader.signFileRequest(request, using: .init(connection: connection, secret: "fixture")))
     }
 
     func testKeyAndDownloadMetadata() throws {
@@ -349,7 +350,7 @@ final class UploadOnlyTests: XCTestCase {
         login.setRequested(true)
         XCTAssertTrue(login.isRequested)
         XCTAssertTrue(login.needsApproval)
-        XCTAssertNil(login.errorMessage)
+        XCTAssertNotEqual(login.feedback.current?.kind, .error)
 
         status = .enabled // Approved in System Settings.
         login.refresh()
@@ -369,15 +370,15 @@ final class UploadOnlyTests: XCTestCase {
                                   unregister: { throw SetupIssue("Unregistration failed") })
         login.setRequested(true)
         XCTAssertFalse(login.isRequested)
-        XCTAssertNotNil(login.errorMessage)
+        XCTAssertEqual(login.feedback.current?.kind, .error)
 
         status = .enabled
         login.refresh()
         XCTAssertTrue(login.isRequested)
-        XCTAssertNil(login.errorMessage)
+        XCTAssertNotEqual(login.feedback.current?.kind, .error)
         login.setRequested(false)
         XCTAssertTrue(login.isRequested)
-        XCTAssertNotNil(login.errorMessage)
+        XCTAssertEqual(login.feedback.current?.kind, .error)
     }
 
     @MainActor func testLaunchAtLoginSwitchRendersInitialStateAndHandlesFailedChanges() throws {
@@ -401,7 +402,7 @@ final class UploadOnlyTests: XCTestCase {
             control.state = expected == .on ? .off : .on
             XCTAssertTrue(control.sendAction(control.action, to: control.target))
             XCTAssertEqual(control.state, expected)
-            XCTAssertNotNil(login.errorMessage)
+            XCTAssertEqual(login.feedback.current?.kind, .error)
             withExtendedLifetime(host) {}
         }
     }
@@ -846,8 +847,109 @@ final class UploadOnlyTests: XCTestCase {
 }
 
 final class FileRequestSetupTransportTests: XCTestCase {
+    func testRefreshChecksOnlyKnownSlotsAndReturnsReceivedFiles() async throws {
+        let account = String(repeating: "a", count: 32)
+        let intake = try R2Connection(accountID: account, bucket: "private-fixture", domain: nil, accessKeyID: "example")
+        let request = try FileRequest(title: "", duration: 900, megabytes: 10, fileCount: 5)
+        let occupied = Set(try [2, 4].map { "/\(intake.bucket)/" + (try request.key(for: $0)) })
+        let transport = PinnedR2Transport(receivedPaths: occupied)
+        let session = transport.makeSession()
+        defer { transport.close(session) }
+        let uploader = R2Uploader(.init(connection: intake, secret: "fixture"), session: session, controlClient: transport)
+        let files = try await uploader.receivedFiles(for: request)
+        XCTAssertEqual(files.keys.sorted(), [2, 4])
+        XCTAssertEqual(files[4]?.filename, "Received File")
+        let calls = transport.takeRequests()
+        XCTAssertEqual(calls.count, 5)
+        XCTAssertTrue(calls.allSatisfy { $0.operation == "HEAD" && $0.signed })
+        XCTAssertEqual(Set(calls.map(\.path)), Set(try request.slots.map { "/\(intake.bucket)/" + (try request.key(for: $0)) }))
+    }
+
+    func testRequestRecordMakesOneConditionalWriteAndDoesNotReplaceAnOccupiedKey() async throws {
+        let account = String(repeating: "a", count: 32)
+        let sharing = try R2Connection(accountID: account, bucket: "public-fixture", domain: "files.example.com", accessKeyID: "example")
+        let intake = try R2Connection(accountID: account, bucket: "private-fixture", domain: nil, accessKeyID: String(repeating: "b", count: 32))
+        let request = try FileRequest(title: "Not public", duration: 900, megabytes: 25)
+        let signed = try R2Uploader.signFileRequest(request, using: .init(connection: intake, secret: "fixture"))
+        let link = try EncryptedRequestLink(request: request, uploads: [signed], page: sharing.publicURL(for: RequestPage.key))
+        for fixture in [200, 412] {
+            let transport = PinnedR2Transport()
+            let session = transport.makeSession()
+            defer { transport.close(session) }
+            let uploader = R2Uploader(.init(connection: sharing, secret: "fixture"), session: session, controlClient: transport)
+            if fixture == 412 { transport.setConflict(status: 412, writeID: "another-writer") }
+            do {
+                try await uploader.publishRequestRecord(link)
+                XCTAssertEqual(fixture, 200)
+            } catch let issue as SetupIssue {
+                XCTAssertEqual(fixture, 412)
+                XCTAssertTrue(issue.message.contains("already in use"))
+            }
+            let calls = transport.takeRequests()
+            XCTAssertEqual(calls.map(\.operation), fixture == 200 ? ["PUT"] : ["PUT", "HEAD"])
+            XCTAssertTrue(calls.allSatisfy { $0.signed && $0.path == "/public-fixture/" + link.recordKey })
+            XCTAssertEqual(calls.first?.precondition, "*")
+            XCTAssertNotNil(calls.first?.writeID)
+        }
+    }
+
+    func testSenderPageRestoresOnlyMissingObjectAndVerifiesPublicBytes() async throws {
+        let account = String(repeating: "a", count: 32)
+        let sharing = try R2Connection(accountID: account, bucket: "public-fixture", domain: "files.example.com", accessKeyID: "example")
+        let intake = try R2Connection(accountID: account, bucket: "private-fixture", domain: nil, accessKeyID: "example")
+        let page = try RequestPage(intake: intake)
+        let html = String(decoding: page.data, as: UTF8.self)
+        for (head, document, putStatus, expected) in [
+            (200, html, 200, R2Uploader.RequestPageStatus.working),
+            (404, html, 200, .restored),
+            (404, html, 412, .working),
+            (200, "Unrelated page", 200, nil),
+        ] {
+            let transport = PinnedR2Transport(page: .init(head: head, document: document, putStatus: putStatus))
+            let session = transport.makeSession()
+            defer { transport.close(session) }
+            let uploader = R2Uploader(.init(connection: sharing, secret: "fixture"), session: session, controlClient: transport)
+            if let expected {
+                let result = try await uploader.ensureRequestPage(page)
+                XCTAssertEqual(result.status, expected)
+                XCTAssertEqual(result.url.absoluteString, "https://files.example.com/\(RequestPage.key)")
+            } else {
+                do { _ = try await uploader.ensureRequestPage(page); XCTFail("Cannot adopt an unrelated page") }
+                catch is R2Uploader.InvalidRequestPage { }
+            }
+            let calls = transport.takeRequests()
+            XCTAssertEqual(calls.map(\.operation), head == 200 ? ["HEAD", "GET"] : putStatus == 412 ? ["HEAD", "PUT", "HEAD", "GET"] : ["HEAD", "PUT", "GET"])
+            XCTAssertTrue(calls.allSatisfy { $0.path.hasSuffix("/\(RequestPage.key)") })
+            XCTAssertEqual(calls.last?.hasSigningHeaders, false)
+            if head == 404 { XCTAssertEqual(calls.first { $0.operation == "PUT" }?.precondition, "*") }
+        }
+    }
+
+    func testPrivateIntakeMustDenyUnsignedS3AndManagedReads() async throws {
+        let origin = await "https://files.example.com"
+        let config = try R2Connection(accountID: String(repeating: "a", count: 32), bucket: "fixture-bucket",
+                                      domain: nil, accessKeyID: "example")
+        let managedHost = "pub-0123456789abcdef0123456789abcdef.r2.dev"
+        let missingAuthorization = "<Error><Code>InvalidArgument</Code><Message>Authorization</Message></Error>"
+        for (status, body, managedStatus, passes) in [(403, nil, 404, true), (400, missingAuthorization, 403, true),
+                                                     (400, "Other error", 403, false), (200, nil, 404, false), (403, nil, 200, false)] {
+            let transport = PinnedR2Transport(setup: .init(publicStatus: status, allowedOrigin: origin, managedStatus: managedStatus, unsignedBody: body))
+            let session = transport.makeSession()
+            defer { transport.close(session) }
+            let uploader = R2Uploader(.init(connection: config, secret: "fixture"), session: session, controlClient: transport)
+            let checks = try await uploader.verifyFileRequests(origin: origin, additionalPublicHosts: [managedHost])
+            XCTAssertEqual(checks.passed, passes)
+            let requests = transport.takeRequests()
+            XCTAssertEqual(requests.last?.operation, "DELETE")
+            let reads = requests.filter { $0.operation == "GET" }
+            XCTAssertEqual(reads.first?.host, URL(string: config.endpoint)?.host)
+            XCTAssertTrue(reads.allSatisfy { !$0.signed && !$0.hasSigningHeaders })
+            if status == 403 || body == missingAuthorization { XCTAssertEqual(reads.last?.host, managedHost) }
+        }
+    }
+
     func testSetupReportsBothChecksAndDeletesTheProbe() async throws {
-        let origin = await FileRequestController.pageOrigin
+        let origin = await "https://files.example.com"
         let config = try R2Connection(accountID: String(repeating: "a", count: 32), bucket: "fixture-bucket",
                                       domain: "files.example.com", accessKeyID: "example")
         for (publicStatus, allowsBrowser) in [(200, true), (403, false), (403, true)] {
@@ -872,11 +974,25 @@ private final class PinnedR2Transport: AWSHTTPClient, Sendable {
     struct SetupFixture {
         let publicStatus: Int
         let allowedOrigin: String?
+        var managedStatus: Int? = nil
+        var unsignedBody: String? = nil
+    }
+
+    struct PageFixture {
+        let head: Int
+        let document: String
+        let putStatus: Int
     }
 
     private let setup: SetupFixture?
+    private let page: PageFixture?
+    private let receivedPaths: Set<String>?
 
-    init(setup: SetupFixture? = nil) { self.setup = setup }
+    init(setup: SetupFixture? = nil, page: PageFixture? = nil, receivedPaths: Set<String>? = nil) {
+        self.setup = setup
+        self.page = page
+        self.receivedPaths = receivedPaths
+    }
 
     struct Request {
         let operation: String
@@ -948,8 +1064,26 @@ private final class PinnedR2Transport: AWSHTTPClient, Sendable {
     func respond(to request: Request) -> (Int, [String: String], String?) {
         state.withLock {
             $0.requests.append(request)
+            if let receivedPaths {
+                guard request.operation == "HEAD", request.signed else { return (500, [:], nil) }
+                return receivedPaths.contains(request.path) ? (200, ["ETag": "fixture", "Content-Length": "5"], nil) : (404, [:], nil)
+            }
+            if let page {
+                switch (request.operation, request.host) {
+                case ("HEAD", let host) where host?.hasSuffix(".r2.cloudflarestorage.com") == true:
+                    return ($0.requests.count == 1 ? page.head : 200, [:], nil)
+                case ("PUT", let host) where host?.hasSuffix(".r2.cloudflarestorage.com") == true:
+                    return (request.precondition == "*" ? page.putStatus : 403, [:], nil)
+                case ("GET", "files.example.com"):
+                    return (200, ["Content-Type": "text/html; charset=utf-8"], page.document)
+                default: return (500, [:], nil)
+                }
+            }
             if let setup {
-                if request.host == "files.example.com" { return (setup.publicStatus, [:], nil) }
+                if request.host == "files.example.com" || request.operation == "GET" && request.host?.hasSuffix(".r2.cloudflarestorage.com") == true {
+                    return (setup.publicStatus, [:], setup.unsignedBody)
+                }
+                if request.host?.hasSuffix(".r2.dev") == true { return (setup.managedStatus ?? 500, [:], nil) }
                 switch request.operation {
                 case "PUT", "DELETE": return (204, [:], nil)
                 case "HEAD":

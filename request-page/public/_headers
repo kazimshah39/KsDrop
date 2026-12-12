@@ -1,6 +1,0 @@
-/*
-  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src https://*.r2.cloudflarestorage.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
-  Referrer-Policy: no-referrer
-  X-Robots-Tag: noindex, nofollow
-  X-Frame-Options: DENY
-  X-Content-Type-Options: nosniff

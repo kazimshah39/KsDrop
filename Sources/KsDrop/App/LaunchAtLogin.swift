@@ -4,7 +4,7 @@ import ServiceManagement
 @MainActor @Observable
 final class LaunchAtLogin {
     private(set) var status: SMAppService.Status = .notRegistered
-    private(set) var errorMessage: String?
+    let feedback = WorkspaceStatusSlot()
 
     // Pending approval is a registration, not permission to launch. Leave the
     // switch on so the user can cancel the request without visiting System Settings.
@@ -32,7 +32,13 @@ final class LaunchAtLogin {
         let current = readStatus()
         if current != status {
             status = current
-            errorMessage = nil
+            if isRequested {
+                feedback.show(needsApproval ? .warning : .success, needsApproval
+                    ? "Approve KsDrop in Login Items to launch it automatically."
+                    : "Launch at login enabled.")
+            } else {
+                feedback.show(.success, "Launch at login disabled.")
+            }
         }
     }
 
@@ -42,12 +48,11 @@ final class LaunchAtLogin {
         do {
             if requested { try register() } else { try unregister() }
             refresh()
-            errorMessage = nil
         } catch {
             refresh()
             // System Settings can change the registration while the app is open.
             if requested == isRequested { return }
-            errorMessage = requested ? "Couldn’t enable launch at login." : "Couldn’t disable launch at login."
+            feedback.show(.error, requested ? "Couldn’t enable launch at login." : "Couldn’t disable launch at login.")
         }
     }
 }

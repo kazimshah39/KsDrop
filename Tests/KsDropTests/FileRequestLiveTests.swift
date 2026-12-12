@@ -15,7 +15,7 @@ final class FileRequestLiveTests: XCTestCase {
         let connection = try R2Connection(accountID: values[0], bucket: values[1], domain: values[2], accessKeyID: values[3])
         let saved = SavedR2Connection(connection: connection, secret: values[4])
         let r2 = R2Uploader(saved)
-        let checks = try await r2.verifyFileRequests(origin: FileRequestController.pageOrigin)
+        let checks = try await r2.verifyFileRequests(origin: try XCTUnwrap(connection.domain))
         XCTAssertEqual(checks, FileRequestSetupChecks(privacy: .passed, browserUploads: .passed))
         let request = try FileRequest(title: "Command QA", duration: 900, megabytes: 10)
         let uploadURL = try R2Uploader.signFileRequest(request, using: saved)
@@ -41,7 +41,7 @@ final class FileRequestLiveTests: XCTestCase {
         // Curl --fail yields 22 on an HTTP failure; confirm the response code separately.
         XCTAssertEqual(try run(command + " --write-out '%{http_code}' >status", in: directory), 22)
         XCTAssertEqual(try String(contentsOf: directory.appending(path: "status"), encoding: .utf8), "412")
-        let (_, response) = try await URLSession.shared.data(from: connection.publicURL(for: request.key))
+        let (_, response) = try await URLSession.shared.data(from: connection.publicURL(for: request.key(for: 1)))
         XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 403)
         let expired = try FileRequest(title: "", duration: 900, megabytes: 10,
                                       now: Date.now.addingTimeInterval(-1_200))

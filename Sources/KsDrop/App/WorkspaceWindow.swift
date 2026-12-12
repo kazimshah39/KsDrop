@@ -28,9 +28,11 @@ final class WorkspaceWindow: NSObject, NSWindowDelegate {
     private static let defaultContentSize = NSSize(width: 760, height: 500)
     private static let sizeKey = "workspaceContentSize"
     let navigation = Navigation()
+    private let historyStatus = WorkspaceStatusSlot()
+    private let launchAtLogin = LaunchAtLogin()
     private let controller: UploadController
     private let requests: FileRequestController
-    private lazy var cloudflare = CloudflareConnectionFlow(uploads: controller, requests: requests)
+    private lazy var cloudflare = CloudflareConnectionFlow(uploads: controller, requests: requests, defaults: defaults)
     private let defaults: UserDefaults
     private let visibleFrame: (NSWindow) -> NSRect?
     private let setActivationPolicy: (NSApplication.ActivationPolicy) -> Void
@@ -52,7 +54,8 @@ final class WorkspaceWindow: NSObject, NSWindowDelegate {
         let window = window ?? makeWindow()
         if window.contentViewController == nil {
             let frame = window.frame
-            let host = NSHostingController(rootView: WorkspaceView(controller: controller, requests: requests, navigation: navigation, cloudflare: cloudflare))
+            let host = NSHostingController(rootView: WorkspaceView(controller: controller, requests: requests, navigation: navigation,
+                                                                    cloudflare: cloudflare, historyStatus: historyStatus, launchAtLogin: launchAtLogin))
             host.sizingOptions = []
             window.contentViewController = host
             // Installing the hosting controller can reset the AppKit frame.
@@ -69,6 +72,8 @@ final class WorkspaceWindow: NSObject, NSWindowDelegate {
         }
         bringForwardIfPresented()
     }
+
+    var isChangingCloudflareSettings: Bool { cloudflare.busy || cloudflare.choosing || cloudflare.editingRetention }
 
     func connectCloudflare() {
         show(.connection)
@@ -145,6 +150,19 @@ private struct WorkspaceView: View {
     let requests: FileRequestController
     let navigation: WorkspaceWindow.Navigation
     let cloudflare: CloudflareConnectionFlow
+    let historyStatus: WorkspaceStatusSlot
+    let launchAtLogin: LaunchAtLogin
+
+    private var status: WorkspaceStatus? {
+        switch navigation.section {
+        case .history: return historyStatus.current
+        case .requests:
+            return (requests.intakeError ?? requests.loadError).map(WorkspaceStatus.passiveError) ?? requests.feedback.current
+        case .connection:
+            return cloudflare.connectionStatus.current ?? controller.setupError.map(WorkspaceStatus.passiveError)
+        case .general: return launchAtLogin.feedback.current
+        }
+    }
 
     var body: some View {
         // Keep navigation visible at every window size, without a sidebar toggle.
@@ -159,22 +177,20 @@ private struct WorkspaceView: View {
             .frame(width: 172)
             Divider()
             VStack(alignment: .leading, spacing: 0) {
-                Text(navigation.section.rawValue).font(.title2.weight(.semibold))
-                    .accessibilityAddTraits(.isHeader)
-                    .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 10)
+                WorkspaceSectionHeader(status: status, section: navigation.section)
                 Divider()
                 switch navigation.section {
                 case .history:
-                    HistoryView(controller: controller)
+                    HistoryView(controller: controller, feedback: historyStatus)
                 case .requests:
-                    FileRequestsView(uploads: controller, requests: requests) {
+                    FileRequestsView(uploads: controller, requests: requests, cloudflare: cloudflare) {
                         navigation.section = .connection
                         cloudflare.start()
                     }
                 case .connection:
                     ScrollView { ConnectionSettings(controller: controller, flow: cloudflare).padding(20) }
                 case .general:
-                    ScrollView { GeneralSettings().padding(20) }
+                    ScrollView { GeneralSettings(launchAtLogin: launchAtLogin).padding(20) }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

@@ -3,10 +3,12 @@ import AuthenticationServices
 import CryptoKit
 import Security
 
-struct CloudflareOAuthConfiguration {
+struct CloudflareOAuthConfiguration: Sendable {
     let clientID: String
     let redirect: URL
     let scopes: String
+    var allowsOfflineAccess = false
+    var requestedScopes: String { allowsOfflineAccess ? scopes + " offline_access" : scopes }
 
     static func load(from bundle: Bundle = .main) throws -> Self {
         guard let clientID = bundle.object(forInfoDictionaryKey: "CloudflareOAuthClientID") as? String,
@@ -17,7 +19,8 @@ struct CloudflareOAuthConfiguration {
               !clientID.isEmpty, !scopes.isEmpty else {
             throw SetupIssue("Cloudflare sign-in isn’t configured in this build.")
         }
-        return .init(clientID: clientID, redirect: redirect, scopes: scopes)
+        return .init(clientID: clientID, redirect: redirect, scopes: scopes,
+                     allowsOfflineAccess: bundle.object(forInfoDictionaryKey: "CloudflareOAuthOfflineAccess") as? Bool == true)
     }
 }
 
@@ -41,7 +44,7 @@ struct CloudflareOAuthAttempt {
         var url = URLComponents(string: "https://dash.cloudflare.com/oauth2/auth")!
         url.queryItems = [
             .init(name: "client_id", value: config.clientID), .init(name: "redirect_uri", value: config.redirect.absoluteString),
-            .init(name: "response_type", value: "code"), .init(name: "scope", value: config.scopes),
+            .init(name: "response_type", value: "code"), .init(name: "scope", value: config.requestedScopes),
             .init(name: "code_challenge", value: challenge), .init(name: "code_challenge_method", value: "S256"),
             .init(name: "state", value: state)
         ]
@@ -66,24 +69,11 @@ struct CloudflareOAuthAttempt {
         return code
     }
 
-    func exchange(code: String, session: URLSession = CloudflareHTTP.direct) async throws -> String {
-        struct Token: Decodable { let access_token: String; let token_type: String }
-        var request = URLRequest(url: URL(string: "https://dash.cloudflare.com/oauth2/token")!)
-        request.httpMethod = "POST"
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        let fields = [("grant_type", "authorization_code"), ("client_id", config.clientID),
-                      ("redirect_uri", config.redirect.absoluteString), ("code", code), ("code_verifier", verifier)]
-        let safe = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
-        request.httpBody = Data(fields.map { key, value in
-            key + "=" + (value.addingPercentEncoding(withAllowedCharacters: safe) ?? "")
-        }.joined(separator: "&").utf8)
-        let (data, response) = try await session.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200,
-              let token = try? JSONDecoder().decode(Token.self, from: data),
-              token.token_type.lowercased() == "bearer", !token.access_token.isEmpty else {
-            throw SetupIssue("Cloudflare couldn’t complete sign-in. Try connecting again.")
-        }
-        return token.access_token
+    func exchange(code: String) async throws -> CloudflareOAuthTokens {
+        try await CloudflareOAuthEndpoint().exchange(fields: [
+            ("grant_type", "authorization_code"), ("client_id", config.clientID),
+            ("redirect_uri", config.redirect.absoluteString), ("code", code), ("code_verifier", verifier),
+        ])
     }
 
     private static func random() throws -> String {
@@ -105,8 +95,7 @@ final class CloudflareSignIn: NSObject, ASWebAuthenticationPresentationContextPr
     private var pending: CheckedContinuation<URL, any Error>?
     private var window: NSWindow?
 
-    func signIn() async throws -> String {
-        let config = try CloudflareOAuthConfiguration.load()
+    func signIn(config: CloudflareOAuthConfiguration) async throws -> CloudflareOAuthTokens {
         let attempt = try CloudflareOAuthAttempt(config: config)
         let callback: URL = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in

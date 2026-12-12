@@ -1,7 +1,5 @@
-import { parseRequest, uploadFile } from './request.mjs';
-
 const fragment = location.hash;
-const request = parseRequest(fragment);
+window.addEventListener('hashchange', () => location.reload());
 const form = document.querySelector('#upload-form');
 const picker = document.querySelector('#file');
 const button = document.querySelector('#upload');
@@ -9,86 +7,88 @@ const progress = document.querySelector('#progress');
 const status = document.querySelector('#status');
 const title = document.querySelector('#request-title');
 const limit = document.querySelector('#file-limit');
+const label = document.querySelector('label[for="file"]');
+const target = document.querySelector('#request-target').dataset;
 const expired = 'This upload link expired. Ask for a new one.';
-const results = {
-  sent: 'File sent.',
-  used: 'A file has already been sent with this link.',
+const problems = {
+  full: 'All file slots are used. Ask for a new link to send more.',
   rejected: 'This upload link was rejected. Ask for a new one.',
-  'too-large': 'The storage service rejected this file as too large. Choose a smaller file.',
-  network: 'Could not connect to storage. Try again.',
-  failed: 'Could not send the file. Try again.',
+  'too-large': 'Storage rejected the file as too large. Choose a smaller file.',
+  network: 'The connection dropped. Ask the requester to check what arrived before trying again.',
+  failed: 'Could not send the remaining files. Try again.',
 };
+let pending = [];
 
 function showStatus(message, error = false) {
   status.textContent = message;
   status.toggleAttribute('data-error', error);
 }
 
-function selectedFile() {
-  return picker.files.length === 1 ? picker.files[0] : null;
-}
-
-function checkFile() {
-  const file = selectedFile();
-  const problem = file?.size === 0 ? 'Choose a file that isn’t empty.'
-    : file?.size > request.maxBytes ? 'This file is too large. Choose a smaller file.' : '';
-  if (problem) picker.setAttribute('aria-invalid', 'true');
-  else picker.removeAttribute('aria-invalid');
-  button.disabled = !file || Boolean(problem);
-  showStatus(problem, Boolean(problem));
-  return button.disabled ? null : file;
-}
-
-function finish(message, error = false) {
-  form.hidden = true;
-  picker.value = '';
-  showStatus(message, error);
-}
-
-if (request.kind === 'ready') {
-  if (request.title.trim()) {
-    title.textContent = request.title;
-    title.hidden = false;
-  }
-  const bytes = new Intl.NumberFormat().format(request.maxBytes);
-  limit.textContent = 'Max size: ' + bytes + (request.maxBytes === 1 ? ' byte.' : ' bytes.');
-  form.hidden = false;
-} else {
-  showStatus(request.kind === 'expired' ? expired : 'Open a valid KsDrop upload link to send a file.', true);
-}
-
-picker.addEventListener('change', checkFile);
-form.addEventListener('submit', async (event) => {
-  event.preventDefault();
-  if (request.kind !== 'ready' || form.hidden || picker.disabled || location.hash !== fragment) return;
-  if (request.expiresAt <= Date.now() / 1000) {
-    finish(expired, true);
-    return;
-  }
-  const file = checkFile();
-  if (!file) return;
-
-  picker.disabled = true;
-  button.disabled = true;
-  progress.removeAttribute('value');
-  progress.hidden = false;
-  showStatus('Uploading…');
-
-  const result = await uploadFile(request.url, file, ({ lengthComputable, loaded, total }) => {
-    if (lengthComputable && total > 0) {
-      progress.max = total;
-      progress.value = loaded;
+showStatus('Loading upload link…');
+loadRequest(fragment, target.account, target.bucket).then(request => {
+  if (location.hash !== fragment) return;
+  showStatus('');
+  if (request.kind === 'ready') {
+    const sender = requestSender(request);
+    if (request.title.trim()) {
+      title.textContent = request.title;
+      title.hidden = false;
     }
-  });
-  progress.hidden = true;
-  if (result === 'sent' || result === 'used' || result === 'rejected') {
-    finish(result === 'rejected' && request.expiresAt <= Date.now() / 1000 ? expired : results[result], result === 'rejected');
+    if (request.slots.length === 1) {
+      label.textContent = 'Choose one file';
+      picker.multiple = false;
+    }
+    const mb = new Intl.NumberFormat().format(request.maxBytes / 1_000_000);
+    limit.textContent = `Up to ${request.slots.length} ${request.slots.length === 1 ? 'file' : 'files'}, ${mb} MB per file.`;
+    form.hidden = false;
+
+    picker.addEventListener('change', () => {
+      const files = Array.from(picker.files);
+      const problem = files.length > sender.remaining ? `Choose up to ${sender.remaining} ${sender.remaining === 1 ? 'file' : 'files'}.`
+        : files.some(file => file.size === 0) ? 'Remove empty files before sending.'
+        : files.some(file => file.size > request.maxBytes) ? `Choose files no larger than ${mb} MB each.` : '';
+      pending = problem ? [] : files;
+      if (problem) picker.setAttribute('aria-invalid', 'true');
+      else picker.removeAttribute('aria-invalid');
+      button.disabled = pending.length === 0;
+      showStatus(problem, Boolean(problem));
+    });
+
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (form.hidden || picker.disabled || pending.length === 0 || location.hash !== fragment) return;
+      picker.disabled = true;
+      button.disabled = true;
+      progress.removeAttribute('value');
+      progress.hidden = false;
+      const total = pending.length;
+      showStatus(total === 1 ? 'Uploading…' : `Uploading 1 of ${total}…`);
+      const { sent, result } = await sender.send(pending, (done, { lengthComputable, loaded, total: bytes }) => {
+        if (total > 1) showStatus(`Uploading ${done + 1} of ${total}…`);
+        if (lengthComputable && bytes > 0) {
+          progress.max = total;
+          progress.value = done + loaded / bytes;
+        }
+      }, () => location.hash === fragment);
+      progress.hidden = true;
+      if (result === 'changed') return;
+
+      const sentText = sent ? (sent === 1 ? 'File sent.' : `${sent} files sent.`) : '';
+      const problem = result === 'expired' || (result === 'rejected' && request.expiresAt <= Date.now() / 1000)
+        ? expired : problems[result];
+      showStatus([sentText, problem].filter(Boolean).join(' '), Boolean(problem));
+      pending = pending.slice(sent);
+      if (result === 'full' || result === 'expired' || result === 'rejected' || result === 'network' || sender.remaining === 0) {
+        form.hidden = true;
+      } else {
+        picker.disabled = false;
+        button.disabled = pending.length === 0;
+      }
+      if (!pending.length || form.hidden) picker.value = '';
+    });
   } else {
-    picker.disabled = false;
-    button.disabled = false;
-    showStatus(results[result], true);
+    showStatus(request.kind === 'expired' ? expired : request.kind === 'unavailable'
+      ? 'Couldn’t load the request. Check your connection and reload.'
+      : 'This upload link is invalid or no longer available. Ask for a new one.', true);
   }
 });
-
-// Opening another request in this tab must not use the earlier request's file or URL.
-window.addEventListener('hashchange', () => location.reload());

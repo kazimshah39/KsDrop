@@ -7,7 +7,11 @@ struct UploadPanel: View {
     let uploadClipboard: () -> Void
 
     let openWorkspace: (WorkspaceWindow.Section) -> Void
-    var copyFileRequest: () -> Void = {}
+    var fileRequestsReady: () -> Bool = { false }
+    var requestInProgress: () -> Bool = { false }
+    var requestActionBlocked: () -> Bool = { false }
+    var copyFileRequest: () async -> Bool = { false }
+    @State private var creatingRequest = false
     var connectCloudflare: () -> Void = {}
     @State private var requestCopied = false
     @State private var requestFeedbackTask: Task<Void, Never>?
@@ -55,24 +59,6 @@ struct UploadPanel: View {
                     ForEach(controller.failures) { failure in failureRow(failure) }
                 }
             }
-            if controller.connection != nil {
-                HStack {
-                    Button(requestCopied ? "Request link copied" : "Copy File Request Link") {
-                        let clipboard = NSPasteboard.general
-                        let change = clipboard.changeCount
-                        copyFileRequest()
-                        guard clipboard.changeCount != change else { return }
-                        requestCopied = true
-                        requestFeedbackTask?.cancel()
-                        requestFeedbackTask = Task { @MainActor in
-                            try? await Task.sleep(for: .seconds(2))
-                            if !Task.isCancelled { requestCopied = false }
-                        }
-                    }.disabled(controller.isConnecting)
-                    Spacer()
-                    Button("File Requests…") { openWorkspace(.requests) }.buttonStyle(.link).font(.caption)
-                }
-            }
             recentUploads
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -82,10 +68,37 @@ struct UploadPanel: View {
         HStack(spacing: 4) {
             Text("KsDrop").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             Spacer()
+            let ready = fileRequestsReady()
+            if creatingRequest || requestInProgress() {
+                ProgressView().controlSize(.mini)
+                    .frame(width: 23, height: 23)
+                    .accessibilityLabel("Creating request link")
+                    .help("Creating request link…")
+            } else {
+                iconButton(ready ? (requestCopied ? "Request link copied" : "Copy File Request Link") : "Set Up File Requests",
+                           icon: requestCopied && ready ? "checkmark" : "tray.and.arrow.down", action: requestLink)
+                    .disabled(requestActionBlocked() || controller.isConnecting)
+            }
             iconButton("Settings", icon: "gearshape") { openWorkspace(.general) }
             iconButton("Quit KsDrop", icon: "power") { NSApp.terminate(nil) }
         }
         .padding(.horizontal, 2)
+    }
+
+    private func requestLink() {
+        guard !creatingRequest else { return }
+        creatingRequest = true
+        requestFeedbackTask?.cancel()
+        requestCopied = false
+        Task { @MainActor in
+            defer { creatingRequest = false }
+            guard await copyFileRequest() else { return }
+            requestCopied = true
+            requestFeedbackTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(4))
+                if !Task.isCancelled { requestCopied = false }
+            }
+        }
     }
 
     private var pasteButton: some View {
@@ -104,11 +117,7 @@ struct UploadPanel: View {
 
     private var recentUploads: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                sectionLabel("Recent uploads")
-                Spacer()
-                Button("View History…") { openWorkspace(.history) }.buttonStyle(.link).font(.caption)
-            }
+            sectionLabel("Recent uploads")
             ForEach(controller.recentUploads) { upload in
                 HStack(spacing: 8) {
                     Image(systemName: "link").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)

@@ -255,6 +255,7 @@ final class SelectedItem: Sendable {
 
     func installConnection(_ saved: SavedR2Connection) throws {
         guard isConnecting, !isShuttingDown else { throw CancellationError() }
+        guard saved.connection.domain != nil else { throw SetupIssue("Public sharing needs a public bucket address.") }
         try save(saved)
         let changed = connection?.accountID != saved.connection.accountID || connection?.bucket != saved.connection.bucket
         connection = saved.connection
@@ -286,9 +287,9 @@ final class SelectedItem: Sendable {
         catch { reportPreparationError(error) }
     }
 
-    func reportInputError(_ message: String) {
+    func reportInputError(_ message: String, name: String? = nil) {
         guard !isShuttingDown else { return }
-        inputIssue = Failure(name: nil, message: message, file: nil)
+        inputIssue = Failure(name: name, message: message, file: nil)
         announceFailure()
     }
 

@@ -89,6 +89,73 @@ final class R2Uploader: UploadStorage {
         catch { throw SetupIssue("The bucket is reachable, but KsDrop couldn’t remove its connection test. Check that the key has Object Read & Write access to this bucket.") }
     }
 
+    enum RequestPageStatus {
+        case working, restored
+    }
+
+    struct InvalidRequestPage: LocalizedError {
+        let errorDescription: String?
+        init(_ message: String) { errorDescription = message }
+    }
+
+    /// Create the fixed sender page only when missing. Accept only the exact expected page.
+    func ensureRequestPage(_ page: RequestPage) async throws -> (url: URL, status: RequestPageStatus) {
+        let key = RequestPage.key
+        let url = try connection.publicURL(for: key)
+        let writeID = UUID().uuidString.lowercased()
+        var status = RequestPageStatus.working
+        // Check using authenticated HEAD so a missing page won't cache a public 404.
+        if try await destination(key: key, writeID: writeID) == .missing {
+            do {
+                try await commit(key: key, writeID: writeID) {
+                    let put = try signedRequest(method: .PUT, key: key, headers: [
+                        "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+                        "If-None-Match": "*", Self.writeIDHeader: writeID,
+                    ])
+                    let (_, response) = try await session.upload(for: put, from: page.data)
+                    try Self.check(response)
+                }
+                status = .restored
+            } catch R2Issue.nameTaken {
+                // Another Mac may have published the same page. Verify without overwriting.
+            }
+        }
+        var get = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        get.httpShouldHandleCookies = false
+        let (bytes, response) = try await session.bytes(for: get, delegate: PublicLinkDelegate())
+        guard let http = response as? HTTPURLResponse else { throw R2Issue.unexpected }
+        if http.statusCode == 429 || http.statusCode >= 500 { throw R2Issue.http(http.statusCode) }
+        guard http.url == url, http.statusCode == 200, http.mimeType == "text/html",
+              http.value(forHTTPHeaderField: "Content-Disposition")?.lowercased().contains("attachment") != true else {
+            throw InvalidRequestPage("The public address didn’t open \(RequestPage.key). Check public access and, if you use a custom domain, its cache rules.")
+        }
+        let mismatch = InvalidRequestPage("The public address returned different content for \(RequestPage.key). Check the file and any cache or page rules in Cloudflare. Nothing was overwritten.")
+        var iterator = bytes.makeAsyncIterator()
+        for byte in page.data where try await iterator.next() != byte { throw mismatch }
+        guard try await iterator.next() == nil else { throw mismatch }
+        return (url, status)
+    }
+
+    /// Normal path: one authenticated, create-only write. Resolve uncertain replies using the write ID.
+    func publishRequestRecord(_ link: EncryptedRequestLink) async throws {
+        let writeID = UUID().uuidString.lowercased()
+        do {
+            try await commit(key: link.recordKey, writeID: writeID) {
+                var put = try signedRequest(method: .PUT, key: link.recordKey, headers: [
+                    "Content-Type": FileRequest.contentType, "Cache-Control": "no-store",
+                    "If-None-Match": "*", Self.writeIDHeader: writeID,
+                ])
+                put.timeoutInterval = 15
+                let (_, response) = try await session.upload(for: put, from: link.record)
+                try Self.check(response)
+            }
+        } catch R2Issue.nameTaken {
+            throw SetupIssue("That request link is already in use. Create a new link to try again.")
+        } catch {
+            throw R2Issue.translate(error)
+        }
+    }
+
     private func removeProbe(_ key: String) async throws {
         try await Task.detached {
             let request = try self.signedRequest(method: .DELETE, key: key)
@@ -171,7 +238,7 @@ final class R2Uploader: UploadStorage {
     func verifyPublicLink(_ url: URL) async throws {
         try Task.checkCancellation()
         guard let target = URLComponents(url: url, resolvingAgainstBaseURL: true),
-              let domain = URLComponents(string: connection.domain),
+              let address = connection.domain, let domain = URLComponents(string: address),
               target.scheme?.lowercased() == "https",
               let host = target.host?.lowercased(), host == domain.host,
               target.port == nil, target.user == nil, target.password == nil,
@@ -333,10 +400,13 @@ final class R2Uploader: UploadStorage {
         try output.close()
     }
 
-    static func signFileRequest(_ request: FileRequest, using saved: SavedR2Connection) throws -> URL {
+    static func signFileRequest(_ request: FileRequest, slot: Int = 1, using saved: SavedR2Connection) throws -> URL {
+        guard !saved.connection.usesDevelopmentURL else {
+            throw SetupIssue("File Requests needs a protected custom domain.")
+        }
         let credentials = StaticCredential(accessKeyId: saved.connection.accessKeyID, secretAccessKey: saved.secret)
         let signer = AWSSigner(credentials: credentials, name: "s3", region: "auto")
-        let raw = try objectURL(for: request.key, connection: saved.connection)
+        let raw = try objectURL(for: request.key(for: slot), connection: saved.connection)
         guard let url = signer.processURL(url: raw) else { throw R2Issue.unexpected }
         return signer.signURL(url: url, method: .PUT,
                               headers: ["Content-Type": FileRequest.contentType, "If-None-Match": "*"],
@@ -346,6 +416,7 @@ final class R2Uploader: UploadStorage {
 
     func verifyFileRequests(origin: String, additionalPublicHosts: [String] = []) async throws -> FileRequestSetupChecks {
         let probe = try FileRequest(title: "", duration: 900, megabytes: 10)
+        let probeKey = try probe.key(for: 1)
         let marker = Data([0x4b])
         // Use the actual signed PUT to prove the signing contract and target key work.
         let signed = try Self.signFileRequest(probe, using: .init(connection: connection, secret: credential.secretAccessKey))
@@ -361,23 +432,56 @@ final class R2Uploader: UploadStorage {
                 throw SetupIssue("Couldn’t verify the request test file in R2.")
             }
         } catch {
-            try? await removeProbe(probe.key)
+            try? await removeProbe(probeKey)
             if error is SetupIssue { throw error }
             throw R2Issue.translate(error)
         }
 
         // These checks are independent. A missing rule must not hide a result for the other step.
-        async let privacy = checkRequestPrivacy(key: probe.key, additionalPublicHosts: additionalPublicHosts)
+        async let privacy = checkRequestPrivacy(key: probeKey, additionalPublicHosts: additionalPublicHosts)
         async let browser = checkBrowserUploads(url: signed, origin: origin)
         let checks = await FileRequestSetupChecks(privacy: privacy, browserUploads: browser)
-        do { try await removeProbe(probe.key) }
+        do { try await removeProbe(probeKey) }
         catch { throw SetupIssue("Couldn’t remove the setup test file. Check that the R2 key still has Object Read & Write access.") }
         try Task.checkCancellation()
         return checks
     }
 
     private func checkRequestPrivacy(key: String, additionalPublicHosts: [String]) async -> FileRequestSetupChecks.Check {
-        let hosts = Set(additionalPublicHosts + [URL(string: connection.domain)?.host].compactMap { $0 })
+        guard let address = connection.domain else {
+            do {
+                var targets = [try Self.objectURL(for: key, connection: connection)]
+                for host in additionalPublicHosts {
+                    guard R2Connection.isManagedHost(host) else { return .needsAttention("Cloudflare returned an invalid intake bucket address.") }
+                    let route = try R2Connection(accountID: connection.accountID, bucket: connection.bucket, domain: host, accessKeyID: connection.accessKeyID)
+                    targets.append(try route.publicURL(for: key))
+                }
+                for (index, target) in targets.enumerated() {
+                    var request = URLRequest(url: target, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+                    request.httpShouldHandleCookies = false
+                    let (bytes, response) = try await session.bytes(for: request)
+                    guard response.url == target, let status = (response as? HTTPURLResponse)?.statusCode else {
+                        return .needsAttention("R2 didn’t confirm that unsigned downloads are blocked.")
+                    }
+                    if [401, 403, 404].contains(status) { continue }
+                    // R2's S3 endpoint can report missing authorization as HTTP 400.
+                    // Accept only that exact XML error, never arbitrary 400s or successful reads.
+                    if index == 0 && status == 400 {
+                        var body = Data()
+                        for try await byte in bytes {
+                            if body.count == 1024 { break }
+                            body.append(byte)
+                        }
+                        if String(decoding: body, as: UTF8.self).contains("<Error><Code>InvalidArgument</Code><Message>Authorization</Message></Error>") { continue }
+                    }
+                    return .needsAttention("R2 didn’t confirm that unsigned downloads are blocked.")
+                }
+                return .passed
+            } catch {
+                return .needsAttention("Couldn’t verify that the intake bucket blocks unsigned downloads.")
+            }
+        }
+        let hosts = Set(additionalPublicHosts + [URL(string: address)?.host].compactMap { $0 })
         guard !hosts.isEmpty else { return .needsAttention("The bucket has no public domain to check.") }
         for host in hosts.sorted() {
             do {
@@ -426,8 +530,27 @@ final class R2Uploader: UploadStorage {
             .map { $0.trimmingCharacters(in: .whitespaces) })
     }
 
-    func receivedFile(for request: FileRequest) async throws -> ReceivedRequestFile? {
-        let head = try signedRequest(method: .HEAD, key: request.key)
+    func receivedFiles(for request: FileRequest) async throws -> [Int: ReceivedRequestFile] {
+        try await withThrowingTaskGroup(of: (Int, ReceivedRequestFile?).self) { group in
+            var slots = request.slots.makeIterator()
+            for _ in 0..<min(request.fileCount, 4) {
+                guard let slot = slots.next() else { break }
+                group.addTask { (slot, try await self.receivedFile(for: request, slot: slot)) }
+            }
+            var files: [Int: ReceivedRequestFile] = [:]
+            while let (slot, file) = try await group.next() {
+                files[slot] = file
+                try Task.checkCancellation()
+                if let next = slots.next() {
+                    group.addTask { (next, try await self.receivedFile(for: request, slot: next)) }
+                }
+            }
+            return files
+        }
+    }
+
+    func receivedFile(for request: FileRequest, slot: Int = 1) async throws -> ReceivedRequestFile? {
+        let head = try signedRequest(method: .HEAD, key: request.key(for: slot))
         let (_, response) = try await session.data(for: head)
         if (response as? HTTPURLResponse)?.statusCode == 404 { return nil }
         try Self.check(response)
@@ -439,9 +562,9 @@ final class R2Uploader: UploadStorage {
                                    bytes: size, etag: etag)
     }
 
-    func saveReceivedFile(for request: FileRequest, expected: ReceivedRequestFile, to destination: URL) async throws {
+    func saveReceivedFile(for request: FileRequest, slot: Int = 1, expected: ReceivedRequestFile, to destination: URL) async throws {
         guard (1...Int64(request.maxBytes)).contains(expected.bytes) else { throw SetupIssue("This file exceeds the request’s download limit or is empty.") }
-        let get = try signedRequest(method: .GET, key: request.key, headers: ["If-Match": expected.etag])
+        let get = try signedRequest(method: .GET, key: request.key(for: slot), headers: ["If-Match": expected.etag])
         let (body, response) = try await session.bytes(for: get)
         try Self.check(response)
         guard let http = response as? HTTPURLResponse,
@@ -526,7 +649,7 @@ enum R2Issue: LocalizedError {
         switch self {
         case .unexpected: "R2 didn’t confirm the upload. Try again."
         case .localSpace: "There isn’t enough room to prepare the file. Free up space and try again."
-        case .publicDomain: "The file isn’t reachable at the public domain. Check that the domain is connected to this bucket and allows public access."
+        case .publicDomain: "The file isn’t reachable at the public address. Check that the address points to this bucket and allows public access."
         case .publicLinkHost: "This link doesn’t match the configured public HTTPS domain."
         case .http(401), .http(403): "R2 denied access. Check the access key and its bucket permissions."
         case .http(404): "R2 couldn’t find the bucket or upload. Check your bucket settings and try again."

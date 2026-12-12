@@ -1,89 +1,113 @@
-const MAX_PAYLOAD_LENGTH = 8192;
-const MAX_URL_LENGTH = 4096;
-const MAX_TITLE_LENGTH = 512;
-const MAX_BYTES = 100_000_000;
-const MAX_PRESIGN_SECONDS = 604_800;
+// EncryptedRequestLink in FileRequests.swift uses the same derivation labels and wire format.
+const requestRecordPrefix = '/_ksdrop-requests-v3/';
+const maxRecordBytes = 12 + 39 + 32 * 20 + 320 + 16;
 
-// Match the raw URL before parsing. The browser would normalize default ports,
-// encoded hostnames, backslashes and dot segments, which aren't part of this contract.
-const R2_URL = /^https:\/\/[0-9a-f]{32}\.r2\.cloudflarestorage\.com\/[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\/_ksdrop-incoming\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\?([^#]+)$/;
-const QUERY_KEYS = new Set([
-  'X-Amz-Algorithm', 'X-Amz-Credential', 'X-Amz-Date', 'X-Amz-Expires',
-  'X-Amz-SignedHeaders', 'X-Amz-Signature', 'X-Amz-Security-Token',
-  'X-Amz-Content-Sha256', 'x-id',
-]);
-const REQUIRED_HEADERS = ['host', 'content-type', 'if-none-match'];
-
-function signatureExpiry(rawUrl) {
-  if (typeof rawUrl !== 'string' || rawUrl.length > MAX_URL_LENGTH || /[^\x21-\x7e]/.test(rawUrl)) return;
-  const match = R2_URL.exec(rawUrl);
-  if (!match) return;
-
-  const query = new Map();
-  for (const part of match[1].split('&')) {
-    const separator = part.indexOf('=');
-    if (separator < 1) return;
-    const key = part.slice(0, separator);
-    if (!QUERY_KEYS.has(key) || query.has(key)) return;
-    const value = decodeURIComponent(part.slice(separator + 1));
-    if (/[^\x21-\x7e]/.test(value)) return;
-    query.set(key, value);
-  }
-
-  if (query.get('X-Amz-Algorithm') !== 'AWS4-HMAC-SHA256') return;
-  const date = query.get('X-Amz-Date') ?? '';
-  const timestamp = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(date);
-  if (!timestamp) return;
-  const [, year, month, day, hour, minute, second] = timestamp;
-  const isoDate = year + '-' + month + '-' + day + 'T' + hour + ':' + minute + ':' + second + '.000Z';
-  const signedAt = new Date(isoDate);
-  if (!Number.isFinite(signedAt.getTime()) || signedAt.toISOString() !== isoDate) return;
-
-  const credential = query.get('X-Amz-Credential') ?? '';
-  const scope = /^[A-Za-z0-9_-]{1,128}\/(\d{8})\/[a-z0-9-]{1,32}\/s3\/aws4_request$/.exec(credential);
-  if (!scope || scope[1] !== date.slice(0, 8)) return;
-  const ttl = query.get('X-Amz-Expires') ?? '';
-  if (!/^[1-9]\d{0,5}$/.test(ttl) || Number(ttl) > MAX_PRESIGN_SECONDS) return;
-  if (!/^[a-f0-9]{64}$/.test(query.get('X-Amz-Signature') ?? '')) return;
-
-  const headers = (query.get('X-Amz-SignedHeaders') ?? '').split(';');
-  if (headers.some((name) => !/^[a-z0-9-]+$/.test(name)) || new Set(headers).size !== headers.length) return;
-  if (!REQUIRED_HEADERS.every((name) => headers.includes(name))) return;
-  if (query.has('X-Amz-Security-Token') && !/^[A-Za-z0-9+/=_-]+$/.test(query.get('X-Amz-Security-Token'))) return;
-  if (query.has('X-Amz-Content-Sha256') && query.get('X-Amz-Content-Sha256') !== 'UNSIGNED-PAYLOAD') return;
-  if (query.has('x-id') && query.get('x-id') !== 'PutObject') return;
-
-  return signedAt.getTime() / 1000 + Number(ttl);
-}
-
-export function parseRequest(fragment, now = Date.now() / 1000) {
-  if (typeof fragment !== 'string' || fragment.length > MAX_PAYLOAD_LENGTH + 1 || !/^#[A-Za-z0-9_-]+$/.test(fragment)) {
-    return { kind: 'invalid' };
-  }
+async function loadRequest(fragment, account, bucket, get = fetch, clock = () => Date.now() / 1000) {
+  const invalid = { kind: 'invalid' };
+  const unavailable = { kind: 'unavailable' };
+  if (!/^#[A-Za-z0-9_-]{21}[AQgw]$/.test(fragment)) return invalid;
   try {
-    const base64 = fragment.slice(1).replace(/-/g, '+').replace(/_/g, '/');
-    const binary = atob(base64);
-    if (btoa(binary).replace(/=+$/, '') !== base64) return { kind: 'invalid' };
-    const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-    const payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return { kind: 'invalid' };
-    const { v, url, expiresAt, maxBytes, title = '' } = payload;
-    if (v !== 1 || typeof title !== 'string' || title.length > MAX_TITLE_LENGTH ||
-        !Number.isSafeInteger(expiresAt) || expiresAt <= 0 ||
-        !Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_BYTES) {
-      return { kind: 'invalid' };
-    }
-    const signedUntil = signatureExpiry(url);
-    if (signedUntil === undefined) return { kind: 'invalid' };
-    const deadline = Math.min(expiresAt, signedUntil);
-    if (deadline <= now) return { kind: 'expired' };
-    return { kind: 'ready', url, expiresAt: deadline, maxBytes, title };
-  } catch {
-    return { kind: 'invalid' };
-  }
+    const encoded = fragment.slice(1).replace(/-/g, '+').replace(/_/g, '/');
+    const secret = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+    const subtle = crypto.subtle;
+    const seed = await subtle.importKey('raw', secret, 'HKDF', false, ['deriveBits', 'deriveKey']);
+    const hkdf = purpose => ({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(),
+      info: new TextEncoder().encode('ksdrop-request-v3:' + purpose) });
+    const lookup = new Uint8Array(await subtle.deriveBits(hkdf('lookup'), seed, 128));
+    const path = requestRecordPrefix + btoa(String.fromCharCode(...lookup)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    let record;
+    try {
+      const response = await get(path, { credentials: 'omit', cache: 'no-store', redirect: 'error',
+        mode: 'same-origin', referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(15_000) });
+      if (!response.ok) return response.status === 404 ? invalid : unavailable;
+      const reader = response.body?.getReader();
+      if (!reader) return invalid;
+      // Bound allocation even if the host returns the wrong object or compresses it.
+      const bytes = new Uint8Array(maxRecordBytes);
+      let size = 0;
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (size + value.length > bytes.length) {
+            await reader.cancel();
+            return invalid;
+          }
+          bytes.set(value, size);
+          size += value.length;
+        }
+      } finally { reader.releaseLock(); }
+      if (size < 12 + 71 + 16) return invalid;
+      record = bytes.subarray(0, size);
+    } catch { return unavailable; }
+    const key = await subtle.deriveKey(hkdf('encryption'), seed, { name: 'AES-GCM', length: 128 }, false, ['decrypt']);
+    const payload = await subtle.decrypt({ name: 'AES-GCM', iv: record.subarray(0, 12) }, key, record.subarray(12));
+    return parseRequest(new Uint8Array(payload), account, bucket, clock());
+  } catch { return invalid; }
 }
 
-export function contentDisposition(filename) {
+function parseRequest(bytes, account, bucket, now = Date.now() / 1000) {
+  const invalid = { kind: 'invalid' };
+  if (!/^[a-f0-9]{32}$/.test(account) || !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket)) return invalid;
+  try {
+    const count = bytes[2];
+    const titleOffset = 39 + 32 * count;
+    if (bytes[0] !== 3 || bytes[1] > 11 || count < 1 || count > 20 ||
+        bytes.length < titleOffset || bytes.length > titleOffset + 320) return invalid;
+    const duration = [900, 3600, 86400][bytes[1] >> 2];
+    const maxBytes = [10, 25, 50, 100][bytes[1] & 3] * 1_000_000;
+    const created = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(3);
+    const expiresAt = created + duration;
+    if (expiresAt <= now) return { kind: 'expired' };
+    const title = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(titleOffset));
+    const hex = (slice) => Array.from(slice, byte => byte.toString(16).padStart(2, '0')).join('');
+    const rawID = hex(bytes.subarray(7, 23));
+    const id = [rawID.slice(0, 8), rawID.slice(8, 12), rawID.slice(12, 16), rawID.slice(16, 20), rawID.slice(20)].join('-');
+    const key = hex(bytes.subarray(23, 39));
+    const date = new Date(created * 1000).toISOString().replace(/[-:]/g, '').replace('.000', '');
+    const query = new URLSearchParams({
+      'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
+      'X-Amz-Credential': key + '/' + date.slice(0, 8) + '/auto/s3/aws4_request',
+      'X-Amz-Date': date,
+      'X-Amz-Expires': String(duration),
+      'X-Amz-SignedHeaders': 'content-type;host;if-none-match',
+    });
+    const base = 'https://' + account + '.r2.cloudflarestorage.com/' + bucket + '/_ksdrop-incoming/' + id;
+    const slots = Array.from({ length: count }, (_, i) => {
+      query.set('X-Amz-Signature', hex(bytes.subarray(39 + 32 * i, 71 + 32 * i)));
+      return base + '/' + (i + 1) + '?' + query;
+    });
+    return { kind: 'ready', slots, title, expiresAt, maxBytes };
+  } catch { return invalid; }
+}
+
+// Start at the first slot not tried in this tab. R2 is the source of truth:
+// a 412 skips an occupied slot; every other failure stops without consuming it.
+function requestSender(request, put = uploadFile, now = () => Date.now() / 1000) {
+  let slot = 0;
+  return {
+    get remaining() { return request.slots.length - slot; },
+    async send(files, onProgress, isCurrent = () => true) {
+      let sent = 0;
+      for (const file of files) {
+        while (true) {
+          if (!isCurrent()) return { sent, result: 'changed' };
+          if (request.expiresAt <= now()) return { sent, result: 'expired' };
+          if (slot >= request.slots.length) return { sent, result: 'full' };
+          const result = await put(request.slots[slot], file, event => onProgress?.(sent, event));
+          if (result === 'used') { slot++; continue; }
+          if (result !== 'sent') return { sent, result };
+          slot++;
+          sent++;
+          break;
+        }
+      }
+      return { sent, result: 'sent' };
+    },
+  };
+}
+
+function contentDisposition(filename) {
   const encoded = Array.from(new TextEncoder().encode(filename), (byte) => {
     const character = String.fromCharCode(byte);
     if (/^[A-Za-z0-9!#$&+.^_\u0060|~-]$/.test(character)) return character;
@@ -92,7 +116,7 @@ export function contentDisposition(filename) {
   return "attachment; filename*=UTF-8''" + encoded;
 }
 
-export function uploadFile(url, file, onProgress) {
+function uploadFile(url, file, onProgress) {
   return new Promise((resolve) => {
     try {
       const xhr = new XMLHttpRequest();

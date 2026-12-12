@@ -4,7 +4,7 @@ import SwiftUI
 
 @MainActor
 struct GeneralSettings: View {
-    @State private var launchAtLogin = LaunchAtLogin()
+    let launchAtLogin: LaunchAtLogin
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -14,12 +14,7 @@ struct GeneralSettings: View {
                     .fixedSize()
             }
             if launchAtLogin.needsApproval {
-                Text("Approve KsDrop in Login Items to launch it automatically.")
-                    .font(.callout).foregroundStyle(.secondary)
                 Button("Open Login Items") { SMAppService.openSystemSettingsLoginItems() }
-            }
-            if let error = launchAtLogin.errorMessage {
-                Text(error).font(.callout).foregroundStyle(.red)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -74,31 +69,44 @@ struct ConnectionSettings: View {
     let flow: CloudflareConnectionFlow
     @State private var domainID: String?
 
+    private var active: Bool { flow.purpose == .sharing }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let connection = controller.connection {
                 Label("Connected to \(connection.bucket)", systemImage: "checkmark.circle")
-                Text(connection.domain).font(.callout).foregroundStyle(.secondary)
+                if let address = connection.domain { Text(address).font(.callout).foregroundStyle(.secondary) }
             }
-            if let message = flow.message {
-                ProgressView(message).controlSize(.small)
-            } else if !flow.accounts.isEmpty {
+            if active && flow.busy {
+                Button("Cancel") { flow.cancel() }
+            } else if active && !flow.accounts.isEmpty {
                 choices("Choose an account", items: flow.accounts, label: \.name, action: flow.choose)
-            } else if !flow.buckets.isEmpty {
+            } else if active && flow.choosingSharingBucket {
+                Text("KsDrop uses a built-in public R2 address for the new bucket. Anyone with a file link can open it.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Create Public Bucket") { flow.createPublicBucket() }.buttonStyle(.borderedProminent)
+                    Button("Use Existing Bucket…") { flow.useExistingBucket() }
+                }.disabled(controller.isBusy)
+            } else if active && !flow.buckets.isEmpty {
                 choices("Choose a bucket", items: flow.buckets, label: \.name, action: flow.choose)
-            } else if !flow.domains.isEmpty {
-                domainChoices
+            } else if active && (!flow.domains.isEmpty || flow.managedHost != nil) {
+                addressChoices
             } else {
-                Text("Sign in to Cloudflare to connect your bucket and set up File Requests.")
+                Text("Connect your bucket to create public links.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Button(controller.connection == nil ? "Connect Cloudflare" : "Manage Cloudflare Setup") { flow.start() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(controller.isBusy)
+                    .disabled(controller.isBusy || flow.busy || flow.choosing || flow.editingRetention)
             }
-            if flow.busy || flow.choosing { Button("Cancel") { flow.cancel() } }
-            if let error = flow.error ?? controller.setupError {
-                Label(error, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
+            if active && !flow.busy && flow.choosing { Button("Cancel") { flow.cancel() } }
+            if controller.connection != nil && !(active && (flow.busy || flow.choosing)) {
+                RetentionSettings(uploads: controller, flow: flow)
+            }
+            if flow.hasCloudflareSignIn && !flow.busy && !flow.choosing && !flow.editingRetention {
+                Button("Forget Cloudflare Sign-In on This Mac") { flow.forgetCloudflareSignIn() }
+                    .buttonStyle(.link)
+                    .help("Keeps your connection, links, and bucket keys. The next settings action will ask you to sign in.")
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -110,23 +118,29 @@ struct ConnectionSettings: View {
         }.disabled(controller.isBusy)
     }
 
-    private var domainChoices: some View {
-        let domain = flow.domains.first(where: { $0.id == domainID }) ?? flow.domains.first
+    private var addressChoices: some View {
+        let current = controller.connection?.domain.flatMap { URL(string: $0)?.host }
+        let domain = flow.domains.first(where: { $0.id == (domainID ?? current) }) ?? flow.domains.first
         return VStack(alignment: .leading, spacing: 8) {
-            if flow.domains.count > 1 {
-                Picker("Public domain", selection: Binding(get: { domain?.id }, set: { domainID = $0 })) {
-                    ForEach(flow.domains) { Text($0.domain).tag(Optional($0.id)) }
-                }
-            } else if let domain { Text(domain.domain) }
-            Text("Use a bucket that no public Worker or other gateway serves. KsDrop can protect only the domains connected directly to R2.")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if flow.needsDevelopmentURLApproval {
-                Text("Turning off the public r2.dev address will stop links that use it. Your custom domains will stay on.")
-                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+            if let domain {
+                if flow.domains.count > 1 {
+                    Picker("Custom domain", selection: Binding(get: { domain.id }, set: { domainID = $0 })) {
+                        ForEach(flow.domains) { Text($0.domain).tag($0.id) }
+                    }
+                } else { Text(domain.domain) }
+                Button("Use Custom Domain") { flow.connectSharing(host: domain.domain) }
+                    .buttonStyle(.borderedProminent)
             }
-            Button(flow.needsDevelopmentURLApproval ? "Turn Off r2.dev & Connect" : "Connect Bucket") {
-                if let domain { flow.choose(domain, allowDisableDevelopmentURL: flow.needsDevelopmentURLApproval) }
-            }.buttonStyle(.borderedProminent).disabled(domain == nil || controller.isBusy)
-        }
+            if let host = flow.managedHost {
+                if domain != nil { Divider().padding(.vertical, 2) }
+                Text(host)
+                Text("Cloudflare rate-limits this address.").font(.callout).foregroundStyle(.secondary)
+                if domain == nil {
+                    Button("Use Existing Bucket URL") { flow.connectSharing(host: host) }.buttonStyle(.borderedProminent)
+                } else {
+                    Button("Use Existing Bucket URL") { flow.connectSharing(host: host) }
+                }
+            }
+        }.disabled(controller.isBusy)
     }
 }
