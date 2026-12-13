@@ -1,12 +1,25 @@
-# KsDrop
+<h1 align="center">
+  <img src="docs/readme-banner.svg" alt="KsDrop" width="900">
+</h1>
 
 <p align="center">
-  <img src="Sources/KsDrop/Assets.xcassets/AppIcon.appiconset/icon_128x128@2x.png" alt="KsDrop logo: a mint K with a detached upper stroke on dark teal" width="120">
+  Upload from your Mac’s menu bar to your Cloudflare R2 bucket and copy a shareable link.
 </p>
 
-KsDrop is a macOS menu bar app that uploads a file to your Cloudflare R2 bucket and copies its public link to the clipboard. It requires **macOS 26 or later on Apple silicon**. Intel Macs are not supported.
+<p align="center">
+  <strong><a href="https://github.com/kazimshah39/KsDrop/releases/latest">Download for macOS</a></strong><br>
+  macOS 26 or later · Apple silicon only
+</p>
 
-[![CI](https://github.com/kazimshah39/KsDrop/actions/workflows/ci.yml/badge.svg)](https://github.com/kazimshah39/KsDrop/actions/workflows/ci.yml)
+<p align="center">
+  <a href="https://github.com/kazimshah39/KsDrop/actions/workflows/ci.yml"><img src="https://github.com/kazimshah39/KsDrop/actions/workflows/ci.yml/badge.svg" alt="CI build status"></a>
+</p>
+
+<p align="center">
+  <a href="#set-up-and-upload">Quick start</a> ·
+  <a href="#file-requests">File Requests</a> ·
+  <a href="#build-and-test">Build from source</a>
+</p>
 
 ## Install
 
@@ -22,9 +35,13 @@ A folder becomes one ZIP and one public link, such as `https://files.example.com
 
 Click the gear in the KsDrop menu to open **General** in the same window. To start KsDrop automatically when you sign in to your Mac, turn on **Launch at Login**. If macOS asks for approval, use **Open Login Items** to allow it.
 
+### Upload progress and queue
+
 While preparing a file or uploading, the menu-bar K gains a short underline and uses a teal that adapts to the menu bar’s light or dark appearance. When macOS is set to differentiate without color or increase contrast, the K stays monochrome and keeps the underline. A small dot flags a new error for 10 seconds, or until you open the menu. Click the K for exact progress, errors, and controls. KsDrop does not open the menu on its own.
 
 Submit more files one at a time to add them to the queue. KsDrop uploads them in order and copies each final URL when its upload starts. **Wait until the file appears in Upload history before sharing its link.** Finishing or retrying an upload does not replace your clipboard again. Cancel the current upload, remove waiting files, or retry failed files from the menu. The queue is cleared when KsDrop quits.
+
+### Public links and history
 
 New links put a cleaned-up filename directly after your public domain. KsDrop keeps capitalization, removes common accents, and turns runs of spaces or punctuation into one hyphen. For example, `Café + Menu.PDF` becomes `Cafe-Menu-m7Q3pT8x.PDF`. The code uses eight random letters or digits. If no letters or digits remain in the name, KsDrop uses `File` before the random code. KsDrop never overwrites an existing object or silently changes a URL it already copied. Files on your Mac and older links stay unchanged.
 
