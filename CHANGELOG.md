@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Replace the macOS app icon with the new Icon Composer design. The menu-bar K is unchanged.
+
 ## [0.28.18] — 2026-12-12
 
 - Put Copy Link and Check for Files directly on request rows. Move routine upload-page maintenance below the list and show Check & Repair up front when the page needs attention.

@@ -1,5 +1,6 @@
 name: KsDrop
 options:
+  minimumXcodeGenVersion: 2.45.1
   bundleIdPrefix: com.ksdrop
   deploymentTarget:
     macOS: "26.0"
@@ -39,6 +40,7 @@ targets:
       - path: Sources/KsDrop/Upload
       - path: Sources/KsDrop/Storage
       - path: Sources/KsDrop/Assets.xcassets
+      - path: Sources/KsDrop/KsDrop.icon
       - path: request-page/public
         type: folder
         buildPhase: resources
@@ -78,7 +80,7 @@ targets:
         INFOPLIST_KEY_LSUIElement: YES
         INFOPLIST_KEY_NSHumanReadableCopyright: "© 2026 Mert Topuz"
         CODE_SIGN_ENTITLEMENTS: Sources/KsDrop/KsDrop.entitlements
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_APPICON_NAME: KsDrop
 
   KsDropShare:
     type: app-extension

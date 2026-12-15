@@ -4,7 +4,7 @@ Please read our [Code of Conduct](CODE_OF_CONDUCT.md) before participating.
 
 ## Setup
 
-Use an Apple silicon Mac running macOS 26 or later, with Xcode 26 or later selected.
+Use an Apple silicon Mac running macOS 26 or later, with Xcode 26 or later selected and XcodeGen 2.45.1 or later.
 
 ```bash
 brew install xcodegen gitleaks pre-commit
@@ -74,12 +74,14 @@ After QA passes, update the existing `/Applications/KsDrop.app` in the same task
 
 ## App icon
 
-The app icon set is generated from `docs/app-icon-artwork.png`. To update it:
+Edit `Sources/KsDrop/KsDrop.icon` in Icon Composer. Keep the package name in sync
+with `ASSETCATALOG_COMPILER_APPICON_NAME` in `project.yml`. Xcode compiles the
+icon at build time. When the artwork changes, export the default macOS appearance
+as `docs/app-icon-preview.png`, then refresh the embedded copy in the README banner:
 
 ```bash
-swift scripts/render_brand_artwork.swift \
-  Sources/KsDrop/Assets.xcassets/KsDropMark.imageset/ksdrop-mark.svg docs/app-icon-artwork.png
-scripts/make_iconset.sh docs/app-icon-artwork.png
+ICON=$(base64 -i docs/app-icon-preview.png | tr -d '\n')
+ICON="$ICON" perl -pi -e 's{data:image/png;base64,[^"]+}{data:image/png;base64,$ENV{ICON}}' docs/readme-banner.svg
 ```
 
 ## Releasing (maintainers)
