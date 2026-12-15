@@ -94,6 +94,7 @@ struct PrivateIntake: Codable, Sendable {
     var verifiedOrigin: String? = nil
     var senderPage: URL? = nil
     var senderBucket: String? = nil
+    var agentChecksum: String? = nil
 }
 
 enum R2Keychain {

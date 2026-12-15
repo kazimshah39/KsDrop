@@ -33,20 +33,17 @@ final class FileRequestController {
     }
 
     struct RequestGroups {
-        let recent: [FileRequestJournal.Entry]
+        let active: [FileRequestJournal.Entry]
         let expired: [FileRequestJournal.Entry]
 
-        init(entries: [FileRequestJournal.Entry], statuses: [UUID: Status], now: Date) {
-            var recent: [FileRequestJournal.Entry] = []
+        init(entries: [FileRequestJournal.Entry], now: Date) {
+            var active: [FileRequestJournal.Entry] = []
             var expired: [FileRequestJournal.Entry] = []
             for entry in entries {
-                let hasDownload: Bool
-                if case .received = statuses[entry.id] { hasDownload = true }
-                else { hasDownload = false }
-                if entry.request.hasExpired(at: now) && !hasDownload { expired.append(entry) }
-                else { recent.append(entry) }
+                if entry.request.hasExpired(at: now) { expired.append(entry) }
+                else { active.append(entry) }
             }
-            self.recent = recent
+            self.active = active
             self.expired = expired
         }
     }
@@ -123,18 +120,27 @@ final class FileRequestController {
     func invalidateSenderPage(for connection: R2Connection) throws {
         guard var intake = repairableIntake(for: connection), intake.senderPage != nil else { return }
         intake.senderPage = nil
+        intake.agentChecksum = nil
         intakes[connection.accountID] = intake
         try saveIntakes(intakes)
     }
 
-    func installPrivateIntake(_ storage: SavedR2Connection, for connection: R2Connection, page: URL) throws {
+    func invalidateAgent(for connection: R2Connection) throws {
+        guard var intake = repairableIntake(for: connection), intake.agentChecksum != nil else { return }
+        intake.agentChecksum = nil
+        intakes[connection.accountID] = intake
+        try saveIntakes(intakes)
+    }
+
+    func installPrivateIntake(_ storage: SavedR2Connection, for connection: R2Connection, page: URL, agentChecksum: String? = nil) throws {
         guard let origin = connection.domain, intakeError == nil, storage.connection.accountID == connection.accountID,
               storage.connection.domain == nil, storage.connection.bucket != connection.bucket,
               page == (try? connection.publicURL(for: RequestPage.key)) else {
             throw SetupIssue("Can’t save this File Requests bucket for the current account.")
         }
         var updated = intakes
-        updated[connection.accountID] = .init(storage: storage, verified: true, verifiedOrigin: origin, senderPage: page, senderBucket: connection.bucket)
+        updated[connection.accountID] = .init(storage: storage, verified: true, verifiedOrigin: origin, senderPage: page,
+                                              senderBucket: connection.bucket, agentChecksum: agentChecksum)
         try saveIntakes(updated)
         intakes = updated
     }
@@ -144,13 +150,14 @@ final class FileRequestController {
         return journal.entries.filter { $0.matches(connection) || $0.matches(intake) }
     }
 
-    func canCopy(_ entry: FileRequestJournal.Entry, for connection: R2Connection) -> Bool {
-        guard !entry.request.isExpired, let storage = activeStorage(for: connection), entry.matches(storage) else { return false }
-        return entry.keyID == storage.accessKeyID && entry.pageURL != nil
+    func agentAvailable(for connection: R2Connection) -> Bool {
+        guard activeStorage(for: connection) != nil, let agent = FileRequestAgent.bundled else { return false }
+        return privateIntake(for: connection)?.agentChecksum == agent.checksum
     }
 
     func canCopyPage(_ entry: FileRequestJournal.Entry, for connection: R2Connection) -> Bool {
-        guard canCopy(entry, for: connection), let page = entry.pageURL,
+        guard !entry.request.isExpired, let storage = activeStorage(for: connection), entry.matches(storage),
+              entry.keyID == storage.accessKeyID, let page = entry.pageURL,
               var parts = URLComponents(url: page, resolvingAgainstBaseURL: false),
               let fragment = parts.percentEncodedFragment, EncryptedRequestLink.isValidFragment(fragment) else { return false }
         parts.fragment = nil
@@ -208,22 +215,21 @@ final class FileRequestController {
         }
     }
 
-    func copyLink(_ entry: FileRequestJournal.Entry, connection: R2Connection, commandSlot: Int? = nil) {
+    func copyLink(_ entry: FileRequestJournal.Entry, connection: R2Connection, asAgentCommand: Bool = false) {
         guard !isCreating else { return }
         do {
-            guard canCopy(entry, for: connection) else { throw SetupIssue("This request has expired or no longer uses a verified R2 connection.") }
-            let text: String
-            if let commandSlot {
-                let upload = try R2Uploader.signFileRequest(entry.request, slot: commandSlot, using: savedConnection(for: entry, publicConnection: connection))
-                text = entry.request.uploadCommand(to: upload)
-            } else {
-                guard canCopyPage(entry, for: connection), let page = entry.pageURL else {
-                    throw SetupIssue("Create a new request for this public bucket address.")
-                }
-                text = page.absoluteString
+            guard canCopyPage(entry, for: connection), let page = entry.pageURL else {
+                throw SetupIssue("This request expired or no longer uses the current upload page. Create a new link.")
             }
-            copy(text)
-            feedback.showCopied(commandSlot != nil ? "Upload command copied." : "Request link copied.")
+            if asAgentCommand {
+                guard agentAvailable(for: connection), let agent = FileRequestAgent.bundled else {
+                    throw SetupIssue("Use Check & Repair in Request settings to enable the agent command.")
+                }
+                copy(agent.command(link: page))
+            } else {
+                copy(page.absoluteString)
+            }
+            feedback.showCopied(asAgentCommand ? "Agent command copied." : "Request link copied.")
         } catch { show(error) }
     }
 
@@ -259,7 +265,9 @@ final class FileRequestController {
         panel.nameFieldStringValue = file.filename
         let response = await withCheckedContinuation { continuation in
             if let window = NSApp.keyWindow {
-                panel.beginSheetModal(for: window) { continuation.resume(returning: $0) }
+                // The chooser can already be a sheet. Attach to the front sheet,
+                // not its parent, which would queue the save panel behind it.
+                panel.beginSheetModal(for: window.attachedSheet ?? window) { continuation.resume(returning: $0) }
             } else {
                 panel.begin { continuation.resume(returning: $0) }
             }

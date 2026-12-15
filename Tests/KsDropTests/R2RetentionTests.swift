@@ -36,11 +36,16 @@ final class R2RetentionTests: XCTestCase {
 
     func testSenderPageRetentionMatchesEnabledDeletionPrefixesOnly() throws {
         let publicTarget = try target()
-        for prefix in ["", "send", "send.html", RequestPage.key, RequestPage.key + "/", "uploads/"] {
+        for prefix in ["", "send", RequestPage.key, RequestPage.key + "/", "_ksdrop-send-", FileRequestAgent.key, "uploads/"] {
             let rule = Self.existing.replacingOccurrences(of: "other/", with: prefix)
-            XCTAssertEqual(try policy(rule, publicTarget).deletesRequestPage, RequestPage.key.hasPrefix(prefix))
-            XCTAssertFalse(try policy(rule.replacingOccurrences(of: "true", with: "false"), publicTarget).deletesRequestPage)
-            XCTAssertFalse(try policy(rule, target(privateIntake: true)).deletesRequestPage)
+            let result = try policy(rule, publicTarget)
+            XCTAssertEqual(result.deletesRequestPage, RequestPage.key.hasPrefix(prefix))
+            XCTAssertEqual(result.deletesRequestAgent, FileRequestAgent.key.hasPrefix(prefix))
+            if prefix == FileRequestAgent.key { XCTAssertFalse(result.endangersRequestLinks) }
+            let disabled = try policy(rule.replacingOccurrences(of: "true", with: "false"), publicTarget)
+            XCTAssertFalse(disabled.deletesRequestPage || disabled.deletesRequestAgent)
+            let privatePolicy = try policy(rule, target(privateIntake: true))
+            XCTAssertFalse(privatePolicy.deletesRequestPage || privatePolicy.deletesRequestAgent)
         }
         let abortOnly = #"{"id":"abort","enabled":true,"conditions":{"prefix":""},"deleteObjectsTransition":null,"abortMultipartUploadsTransition":{"condition":{"type":"Age","maxAge":604800}}}"#
         XCTAssertFalse(try policy(abortOnly, publicTarget).deletesRequestPage)

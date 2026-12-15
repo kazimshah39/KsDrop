@@ -3,55 +3,64 @@ import XCTest
 @testable import KsDrop
 
 final class FileRequestLiveTests: XCTestCase {
-    @MainActor func testLiveRequestCommandIsPrivateAndCreateOnly() async throws {
+    @MainActor func testLiveAgentCommandIsPrivateAndCreateOnly() async throws {
         let env = ProcessInfo.processInfo.environment
-        let names = ["ACCOUNT", "BUCKET", "DOMAIN", "ACCESS_KEY", "SECRET"].map { "KSDROP_REQUEST_QA_\($0)" }
+        let names = ["ACCOUNT", "BUCKET", "DOMAIN", "ACCESS_KEY", "SECRET", "PUBLIC_BUCKET", "PUBLIC_ACCESS_KEY", "PUBLIC_SECRET"]
+            .map { "KSDROP_REQUEST_QA_\($0)" }
         if names.allSatisfy({ env[$0] == nil }), env["KSDROP_REQUIRE_LIVE_REQUEST"] != "1" {
-            throw XCTSkip("No disposable File Requests R2 bucket configured.")
+            throw XCTSkip("No disposable File Requests R2 buckets configured.")
         }
         let values = try names.map { try XCTUnwrap(env[$0], "Missing disposable bucket setting \($0)") }
-        XCTAssertTrue(values[1].hasPrefix("ksdrop-") && values[1].contains("qa"))
-        guard values[1].hasPrefix("ksdrop-"), values[1].contains("qa") else { return }
-        let connection = try R2Connection(accountID: values[0], bucket: values[1], domain: values[2], accessKeyID: values[3])
-        let saved = SavedR2Connection(connection: connection, secret: values[4])
-        let r2 = R2Uploader(saved)
-        let checks = try await r2.verifyFileRequests(origin: try XCTUnwrap(connection.domain))
-        XCTAssertEqual(checks, FileRequestSetupChecks(privacy: .passed, browserUploads: .passed))
-        let request = try FileRequest(title: "Command QA", duration: 900, megabytes: 10)
-        let uploadURL = try R2Uploader.signFileRequest(request, using: saved)
-        let contents = Data("Command fixture\n".utf8)
+        for bucket in [values[1], values[5]] {
+            guard bucket.hasPrefix("ksdrop-"), bucket.contains("qa") else { return XCTFail("Refusing to use a non-QA bucket.") }
+        }
+        let intake = try R2Connection(accountID: values[0], bucket: values[1], domain: nil, accessKeyID: values[3])
+        let sharing = try R2Connection(accountID: values[0], bucket: values[5], domain: values[2], accessKeyID: values[6])
+        guard sharing.usesDevelopmentURL, sharing.bucket != intake.bucket else { return XCTFail("Use distinct disposable buckets and r2.dev only.") }
+        let privateStorage = R2Uploader(.init(connection: intake, secret: values[4]))
+        let publicStorage = R2Uploader(.init(connection: sharing, secret: values[7]))
+        let page = try await publicStorage.ensureRequestPage(RequestPage(intake: intake)).url
+        let helper = try XCTUnwrap(FileRequestAgent.bundled)
+        _ = try await publicStorage.ensureRequestAgent(helper)
+        let request = try FileRequest(title: "Agent QA", duration: 900, megabytes: 10, fileCount: 3)
+        let urls = try request.slots.map { try R2Uploader.signFileRequest(request, slot: $0, using: .init(connection: intake, secret: values[4])) }
+        let link = try EncryptedRequestLink(request: request, uploads: urls, page: page)
+        try await publicStorage.publishRequestRecord(link)
+
+        // Occupy slot 1 independently before the agent runs.
+        var first = URLRequest(url: urls[0])
+        first.httpMethod = "PUT"
+        first.setValue("*", forHTTPHeaderField: "If-None-Match")
+        first.setValue(FileRequest.contentType, forHTTPHeaderField: "Content-Type")
+        let (_, firstResult) = try await URLSession.shared.upload(for: first, from: Data("Already received\n".utf8))
+        XCTAssertEqual((firstResult as? HTTPURLResponse)?.statusCode, 200)
+        let before = try await privateStorage.receivedFiles(for: request)
+        XCTAssertNotNil(before[1])
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let name = "Café plus #1.txt"
-        try contents.write(to: directory.appending(path: name))
-        let command = request.uploadCommand(to: uploadURL).replacingOccurrences(of: "FILE='./file-to-send.pdf'", with: "FILE='./\(name)'")
-
-        // Run the exact emitted shell command, not a different HTTP client.
-        let first = try run(command, in: directory)
-        XCTAssertEqual(first, 0, "The generated curl command should send the fixture")
-        guard first == 0 else { return }
-        let received = try await r2.receivedFile(for: request)
-        let file = try XCTUnwrap(received)
-        XCTAssertEqual(file.filename, name)
-        XCTAssertEqual(file.bytes, Int64(contents.count))
-        let destination = directory.appending(path: "private-download")
-        try await r2.saveReceivedFile(for: request, expected: file, to: destination)
-        XCTAssertEqual(try Data(contentsOf: destination), contents)
-        // Curl --fail yields 22 on an HTTP failure; confirm the response code separately.
-        XCTAssertEqual(try run(command + " --write-out '%{http_code}' >status", in: directory), 22)
-        XCTAssertEqual(try String(contentsOf: directory.appending(path: "status"), encoding: .utf8), "412")
-        let (_, response) = try await URLSession.shared.data(from: connection.publicURL(for: request.key(for: 1)))
-        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 403)
-        let expired = try FileRequest(title: "", duration: 900, megabytes: 10,
-                                      now: Date.now.addingTimeInterval(-1_200))
-        let expiredURL = try R2Uploader.signFileRequest(expired, using: saved)
-        let expiredCommand = expired.uploadCommand(to: expiredURL).replacingOccurrences(of: "FILE='./file-to-send.pdf'", with: "FILE='./\(name)'")
-        XCTAssertEqual(try run(expiredCommand + " --write-out '%{http_code}' >status", in: directory), 22)
-        XCTAssertEqual(try String(contentsOf: directory.appending(path: "status"), encoding: .utf8), "403")
-        let expiredFile = try await r2.receivedFile(for: expired)
-        XCTAssertNil(expiredFile)
-        // Leave the occupied slot in place until the disposable bucket is removed by QA.
+        let namesToSend = ["Café plus #1.txt", "Second file.txt"]
+        for (index, name) in namesToSend.enumerated() {
+            try Data("Fixture \(index)\n".utf8).write(to: directory.appending(path: name))
+        }
+        let command = helper.command(link: link.url) + " " + namesToSend.map { "'./\($0)'" }.joined(separator: " ")
+        XCTAssertEqual(try run(command, in: directory), 0)
+        let received = try await privateStorage.receivedFiles(for: request)
+        XCTAssertEqual(received[1], before[1])
+        for (index, name) in namesToSend.enumerated() {
+            let file = try XCTUnwrap(received[index + 2])
+            XCTAssertEqual(file.filename, name)
+            let destination = directory.appending(path: "verified-\(index)")
+            try await privateStorage.saveReceivedFile(for: request, slot: index + 2, expected: file, to: destination)
+            XCTAssertEqual(try Data(contentsOf: destination), try Data(contentsOf: directory.appending(path: name)))
+        }
+        XCTAssertNotEqual(try run(command, in: directory), 0)
+        let after = try await privateStorage.receivedFiles(for: request)
+        XCTAssertEqual(after, received)
+        var parts = try XCTUnwrap(URLComponents(url: urls[1], resolvingAgainstBaseURL: false))
+        parts.query = nil
+        let (_, unsigned) = try await URLSession.shared.data(from: XCTUnwrap(parts.url))
+        XCTAssertEqual((unsigned as? HTTPURLResponse)?.statusCode, 403)
     }
 
     private func run(_ command: String, in directory: URL) throws -> Int32 {
@@ -59,7 +68,9 @@ final class FileRequestLiveTests: XCTestCase {
         shell.executableURL = URL(fileURLWithPath: "/bin/sh")
         shell.currentDirectoryURL = directory
         shell.arguments = ["-c", command]
-        // The shell command contains a live short-lived upload URL. Never log it.
+        var environment = ProcessInfo.processInfo.environment
+        if let path = environment["KSDROP_REQUEST_QA_PATH"] { environment["PATH"] = path }
+        shell.environment = environment
         shell.standardOutput = FileHandle.nullDevice
         shell.standardError = FileHandle.nullDevice
         try shell.run()

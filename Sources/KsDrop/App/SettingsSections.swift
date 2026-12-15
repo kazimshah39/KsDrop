@@ -67,59 +67,110 @@ struct LaunchAtLoginSwitch: NSViewRepresentable {
 struct ConnectionSettings: View {
     let controller: UploadController
     let flow: CloudflareConnectionFlow
-    @State private var domainID: String?
-
-    private var active: Bool { flow.purpose == .sharing }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let connection = controller.connection {
                 Label("Connected to \(connection.bucket)", systemImage: "checkmark.circle")
                 if let address = connection.domain { Text(address).font(.callout).foregroundStyle(.secondary) }
-            }
-            if active && flow.busy {
-                Button("Cancel") { flow.cancel() }
-            } else if active && !flow.accounts.isEmpty {
-                choices("Choose an account", items: flow.accounts, label: \.name, action: flow.choose)
-            } else if active && flow.choosingSharingBucket {
-                Text("KsDrop uses a built-in public R2 address for the new bucket. Anyone with a file link can open it.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                HStack {
-                    Button("Create Public Bucket") { flow.createPublicBucket() }.buttonStyle(.borderedProminent)
-                    Button("Use Existing Bucket…") { flow.useExistingBucket() }
-                }.disabled(controller.isBusy)
-            } else if active && !flow.buckets.isEmpty {
-                choices("Choose a bucket", items: flow.buckets, label: \.name, action: flow.choose)
-            } else if active && (!flow.domains.isEmpty || flow.managedHost != nil) {
-                addressChoices
             } else {
                 Text("Connect your bucket to create public links.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Button(controller.connection == nil ? "Connect Cloudflare" : "Manage Cloudflare Setup") { flow.start() }
+            }
+            HStack {
+                Button(controller.connection == nil ? "Connect Cloudflare…" : "Manage Cloudflare Setup…") { flow.openSetup() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(controller.isBusy || flow.busy || flow.choosing || flow.editingRetention)
+                    .disabled(!flow.canOpenSheet)
+                if flow.sheet == nil && flow.busy && flow.purpose == .retention {
+                    Button("Cancel Check") { flow.cancel() }
+                }
             }
-            if active && !flow.busy && flow.choosing { Button("Cancel") { flow.cancel() } }
-            if controller.connection != nil && !(active && (flow.busy || flow.choosing)) {
-                RetentionSettings(uploads: controller, flow: flow)
+            if controller.connection != nil {
+                RetentionSettings(flow: flow)
             }
-            if flow.hasCloudflareSignIn && !flow.busy && !flow.choosing && !flow.editingRetention {
+            if flow.hasCloudflareSignIn {
                 Button("Forget Cloudflare Sign-In on This Mac") { flow.forgetCloudflareSignIn() }
                     .buttonStyle(.link)
+                    .disabled(flow.busy || flow.sheet != nil)
                     .help("Keeps your connection, links, and bucket keys. The next settings action will ask you to sign in.")
             }
-        }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .sheet(item: Binding(get: { flow.sheet }, set: { if $0 == nil { flow.closeSheet() } })) { panel in
+            switch panel {
+            case .setup: CloudflareSetupSheet(uploads: controller, flow: flow)
+            case .retention(let target): RetentionSheet(target: target, uploads: controller, flow: flow)
+            }
+        }
+    }
+}
+
+@MainActor
+private struct CloudflareSetupSheet: View {
+    let uploads: UploadController
+    let flow: CloudflareConnectionFlow
+    @State private var domainID: String?
+    @State private var openingStatus: WorkspaceStatus?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Cloudflare Setup").font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            if !flow.busy {
+                steps.disabled(uploads.isBusy)
+            }
+            WorkspaceStatusMessage(status: flow.connectionStatus.current == openingStatus ? nil : flow.connectionStatus.current,
+                                   announcesResults: flow.sheet != nil)
+            HStack {
+                Spacer()
+                Button("Cancel") { flow.closeSheet() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(flow.committing)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+        .interactiveDismissDisabled(flow.committing)
+        .task {
+            openingStatus = flow.connectionStatus.current
+            flow.start(.sharing)
+        }
+    }
+
+    @ViewBuilder private var steps: some View {
+        if !flow.accounts.isEmpty {
+            choices("Choose an account", items: flow.accounts, label: \.name, action: flow.choose)
+        } else if flow.choosingSharingBucket {
+            Text("A new bucket uses Cloudflare’s built-in r2.dev address. Anyone with a file link can open it.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Create Public Bucket") { flow.createPublicBucket() }.buttonStyle(.borderedProminent)
+                Button("Use Existing Bucket…") { flow.useExistingBucket() }
+            }
+        } else if !flow.buckets.isEmpty {
+            choices("Choose a bucket", items: flow.buckets, label: \.name, action: flow.choose)
+        } else if !flow.domains.isEmpty || flow.managedHost != nil {
+            addressChoices
+        } else {
+            Button("Try Again") { flow.start(.sharing) }.buttonStyle(.borderedProminent)
+        }
     }
 
     private func choices<Item: Identifiable>(_ title: String, items: [Item], label: KeyPath<Item, String>, action: @escaping (Item) -> Void) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title).font(.headline).accessibilityAddTraits(.isHeader)
-            ForEach(items) { item in Button(item[keyPath: label]) { action(item) } }
-        }.disabled(controller.isBusy)
+            ViewThatFits(in: .vertical) {
+                VStack(alignment: .leading, spacing: 6) { choiceButtons(items, label: label, action: action) }
+                ScrollView { LazyVStack(alignment: .leading, spacing: 6) { choiceButtons(items, label: label, action: action) } }
+            }
+            .frame(maxHeight: 240)
+        }
+    }
+
+    private func choiceButtons<Item: Identifiable>(_ items: [Item], label: KeyPath<Item, String>, action: @escaping (Item) -> Void) -> some View {
+        ForEach(items) { item in Button(item[keyPath: label]) { action(item) } }
     }
 
     private var addressChoices: some View {
-        let current = controller.connection?.domain.flatMap { URL(string: $0)?.host }
+        let current = uploads.connection?.domain.flatMap { URL(string: $0)?.host }
         let domain = flow.domains.first(where: { $0.id == (domainID ?? current) }) ?? flow.domains.first
         return VStack(alignment: .leading, spacing: 8) {
             if let domain {
@@ -136,11 +187,11 @@ struct ConnectionSettings: View {
                 Text(host)
                 Text("Cloudflare rate-limits this address.").font(.callout).foregroundStyle(.secondary)
                 if domain == nil {
-                    Button("Use Existing Bucket URL") { flow.connectSharing(host: host) }.buttonStyle(.borderedProminent)
+                    Button("Use r2.dev Address") { flow.connectSharing(host: host) }.buttonStyle(.borderedProminent)
                 } else {
-                    Button("Use Existing Bucket URL") { flow.connectSharing(host: host) }
+                    Button("Use r2.dev Address") { flow.connectSharing(host: host) }
                 }
             }
-        }.disabled(controller.isBusy)
+        }
     }
 }

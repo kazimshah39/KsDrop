@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.29.0] — 2026-12-15
+
+- Make the copied agent command shorter and explain where to add file paths. Running it unchanged no longer looks for a dummy file.
+
+- Use native sheets for expired requests, multi-file downloads, Cloudflare setup, and retention editing. Keep quick actions inline.
+
+- Move New Request and Request Settings into native macOS sheets. The New Request sheet closes after copying the link and keeps your inputs if creation fails.
+
+- Put File Request actions directly on each row as icons with hover labels, and move expired requests out of the active list.
+
+- Copy one terminal command for any File Request. It verifies a helper in the selected public bucket and sends one or more files directly to unused slots in private R2. Browser links are unchanged.
+
 - Replace the macOS app icon with the new Icon Composer design. The menu-bar K is unchanged.
 
 ## [0.28.18] — 2026-12-12

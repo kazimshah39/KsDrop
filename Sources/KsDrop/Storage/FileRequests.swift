@@ -45,20 +45,6 @@ struct FileRequest: Codable, Identifiable, Equatable, Sendable {
         self.fileCount = fileCount
     }
 
-    func uploadCommand(to url: URL) -> String {
-        // Edit FILE only; expand quoted paths without interpreting names as shell syntax.
-        let quotedURL = "'" + url.absoluteString.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        return """
-        FILE='./file-to-send.pdf'
-        NAME=$(basename -- "$FILE")
-        ENCODED=$(printf '%s' "$NAME" | LC_ALL=C od -An -v -tx1 | awk '{for (i=1; i<=NF; i++) printf "%%%s", $i}')
-        curl --fail --show-error --globoff --upload-file "$FILE" \\
-          --header 'Content-Type: application/octet-stream' --header 'If-None-Match: *' \\
-          --header "Content-Disposition: attachment; filename*=UTF-8''$ENCODED" \\
-          \(quotedURL)
-        """
-    }
-
     static func filename(from disposition: String?) -> String {
         let prefix = "attachment; filename*=UTF-8''"
         guard let disposition, disposition.utf8.count <= 4096, disposition.hasPrefix(prefix),
@@ -143,6 +129,42 @@ struct EncryptedRequestLink: Sendable {
         guard input.count == count * 2, input.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
         func digit(_ byte: UInt8) -> UInt8 { byte < 58 ? byte - 48 : byte - 87 }
         return stride(from: 0, to: input.count, by: 2).map { (digit(input[$0]) << 4) | digit(input[$0 + 1]) }
+    }
+}
+
+/// Static code only. The published helper never contains a request secret or bucket credentials.
+struct FileRequestAgent: Sendable {
+    static let key = "_ksdrop-send-v1.sh"
+    static let bundled: Self? = {
+        guard let file = Bundle.main.url(forResource: "send-v1", withExtension: "sh", subdirectory: "public"),
+              let data = try? Data(contentsOf: file) else { return nil }
+        return Self(data: data)
+    }()
+    let data: Data
+    let checksum: String
+
+    init(data: Data) {
+        self.data = data
+        checksum = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func command(link: URL) -> String {
+        let quotedLink = "'" + link.absoluteString.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        // The validated request link holds the origin. Do not send its fragment to the helper host.
+        // Restore the one trailing newline stripped by command substitution before hashing.
+        return #"""
+        # Add each file's full path in quotes after ks_send on the last line. Run where the files exist (inside Docker if needed).
+        ks_send() (
+          fail() { echo "KsDrop: $*" >&2; exit 1; }
+          [ "$#" -gt 0 ] || fail 'No files specified. Add file paths after ks_send.'
+          command -v curl >/dev/null && command -v openssl >/dev/null || fail 'curl and OpenSSL are required.'
+          u=\#(quotedLink)
+          s=$(curl -qfsS --max-time 15 --max-filesize 131072 "${u%/\#(RequestPage.key)#*}/\#(Self.key)") || fail 'Could not download the helper. Check network access.'
+          h=$(printf '%s\n' "$s" | openssl dgst -sha256 -r) && [ "${h%% *}" = \#(checksum) ] || fail 'Upload helper verification failed.'
+          sh -c "$s" -- "$u" "$@"
+        )
+        ks_send
+        """#
     }
 }
 

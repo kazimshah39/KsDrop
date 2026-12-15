@@ -78,6 +78,7 @@ struct R2RetentionPolicy: Equatable, Sendable {
     let selection: R2Retention
     let otherDeletionRules: Bool
     let deletesRequestPage: Bool
+    let deletesRequestAgent: Bool
     let canExpireActiveRequestRecords: Bool
     var endangersRequestLinks: Bool { deletesRequestPage || canExpireActiveRequestRecords }
     private let id: String
@@ -108,11 +109,15 @@ struct R2RetentionPolicy: Equatable, Sendable {
             }
             selection = saved
         } else { selection = .none }
-        deletesRequestPage = !target.isPrivate && raw.contains { rule in
-            guard rule["enabled"] as? Bool == true, let deletion = rule["deleteObjectsTransition"], !(deletion is NSNull) else { return false }
-            let prefix = (rule["conditions"] as? [String: Any])?["prefix"] as? String ?? ""
-            return RequestPage.key.hasPrefix(prefix)
+        func deletesAsset(_ key: String) -> Bool {
+            !target.isPrivate && raw.contains { rule in
+                guard rule["enabled"] as? Bool == true, let deletion = rule["deleteObjectsTransition"], !(deletion is NSNull) else { return false }
+                let prefix = (rule["conditions"] as? [String: Any])?["prefix"] as? String ?? ""
+                return key.hasPrefix(prefix)
+            }
         }
+        deletesRequestPage = deletesAsset(RequestPage.key)
+        deletesRequestAgent = deletesAsset(FileRequestAgent.key)
         // Record cleanup is safe when an age rule cannot run before the longest request expires.
         // Unknown or fixed-date rules may remove a newly issued record immediately.
         canExpireActiveRequestRecords = !target.isPrivate && raw.contains { rule in

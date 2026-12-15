@@ -100,7 +100,15 @@ final class R2Uploader: UploadStorage {
 
     /// Create the fixed sender page only when missing. Accept only the exact expected page.
     func ensureRequestPage(_ page: RequestPage) async throws -> (url: URL, status: RequestPageStatus) {
-        let key = RequestPage.key
+        try await ensureRequestAsset(key: RequestPage.key, data: page.data, mime: "text/html", label: "upload page")
+    }
+
+    /// Only called from explicit File Requests setup or repair on the selected public origin.
+    func ensureRequestAgent(_ agent: FileRequestAgent) async throws -> URL {
+        try await ensureRequestAsset(key: FileRequestAgent.key, data: agent.data, mime: "application/octet-stream", label: "agent helper").url
+    }
+
+    private func ensureRequestAsset(key: String, data: Data, mime: String, label: String) async throws -> (url: URL, status: RequestPageStatus) {
         let url = try connection.publicURL(for: key)
         let writeID = UUID().uuidString.lowercased()
         var status = RequestPageStatus.working
@@ -109,15 +117,15 @@ final class R2Uploader: UploadStorage {
             do {
                 try await commit(key: key, writeID: writeID) {
                     let put = try signedRequest(method: .PUT, key: key, headers: [
-                        "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
-                        "If-None-Match": "*", Self.writeIDHeader: writeID,
+                        "Content-Type": mime == "text/html" ? "text/html; charset=utf-8" : mime,
+                        "Cache-Control": "no-store", "If-None-Match": "*", Self.writeIDHeader: writeID,
                     ])
-                    let (_, response) = try await session.upload(for: put, from: page.data)
+                    let (_, response) = try await session.upload(for: put, from: data)
                     try Self.check(response)
                 }
                 status = .restored
             } catch R2Issue.nameTaken {
-                // Another Mac may have published the same page. Verify without overwriting.
+                // Another Mac may have published the same asset. Verify without overwriting.
             }
         }
         var get = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
@@ -125,13 +133,13 @@ final class R2Uploader: UploadStorage {
         let (bytes, response) = try await session.bytes(for: get, delegate: PublicLinkDelegate())
         guard let http = response as? HTTPURLResponse else { throw R2Issue.unexpected }
         if http.statusCode == 429 || http.statusCode >= 500 { throw R2Issue.http(http.statusCode) }
-        guard http.url == url, http.statusCode == 200, http.mimeType == "text/html",
-              http.value(forHTTPHeaderField: "Content-Disposition")?.lowercased().contains("attachment") != true else {
-            throw InvalidRequestPage("The public address didn’t open \(RequestPage.key). Check public access and, if you use a custom domain, its cache rules.")
+        guard http.url == url, http.statusCode == 200, http.mimeType == mime,
+              mime != "text/html" || http.value(forHTTPHeaderField: "Content-Disposition")?.lowercased().contains("attachment") != true else {
+            throw InvalidRequestPage("The public address didn’t open the \(label). Check public access and any cache rules.")
         }
-        let mismatch = InvalidRequestPage("The public address returned different content for \(RequestPage.key). Check the file and any cache or page rules in Cloudflare. Nothing was overwritten.")
+        let mismatch = InvalidRequestPage("The public address returned different content for the \(label). Check the file and any cache or page rules in Cloudflare. Nothing was overwritten.")
         var iterator = bytes.makeAsyncIterator()
-        for byte in page.data where try await iterator.next() != byte { throw mismatch }
+        for byte in data where try await iterator.next() != byte { throw mismatch }
         guard try await iterator.next() == nil else { throw mismatch }
         return (url, status)
     }

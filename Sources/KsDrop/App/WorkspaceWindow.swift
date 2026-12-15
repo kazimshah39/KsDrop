@@ -22,6 +22,7 @@ final class WorkspaceWindow: NSObject, NSWindowDelegate {
     @Observable
     final class Navigation {
         var section: Section = .history
+        var requestSheet: FileRequestsView.Sheet?
     }
 
     private static let minimumContentSize = NSSize(width: 720, height: 350)
@@ -50,7 +51,7 @@ final class WorkspaceWindow: NSObject, NSWindowDelegate {
     }
 
     func windowForPresentation(_ section: Section) -> NSWindow {
-        navigation.section = section
+        if navigation.requestSheet == nil, cloudflare.sheet == nil { navigation.section = section }
         let window = window ?? makeWindow()
         if window.contentViewController == nil {
             let frame = window.frame
@@ -73,18 +74,18 @@ final class WorkspaceWindow: NSObject, NSWindowDelegate {
         bringForwardIfPresented()
     }
 
-    var isChangingCloudflareSettings: Bool { cloudflare.busy || cloudflare.choosing || cloudflare.editingRetention }
+    var isChangingCloudflareSettings: Bool { cloudflare.busy || cloudflare.sheet != nil }
 
     func connectCloudflare() {
         show(.connection)
-        cloudflare.start()
+        if navigation.requestSheet == nil { cloudflare.openSetup() }
     }
 
     func bringForwardIfPresented() {
         guard isPresented, let window else { return }
         if window.isMiniaturized { window.deminiaturize(nil) }
         NSApp.activate()
-        window.makeKeyAndOrderFront(nil)
+        (window.attachedSheet ?? window).makeKeyAndOrderFront(nil)
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
@@ -93,7 +94,9 @@ final class WorkspaceWindow: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         rememberContentSize()
+        cloudflare.closeSheet()
         cloudflare.cancel()
+        navigation.requestSheet = nil
         // Release History work on close.
         window?.contentViewController = nil
         if isPresented {
@@ -177,15 +180,18 @@ private struct WorkspaceView: View {
             .frame(width: 172)
             Divider()
             VStack(alignment: .leading, spacing: 0) {
-                WorkspaceSectionHeader(status: status, section: navigation.section)
+                WorkspaceSectionHeader(status: status, section: navigation.section,
+                                       showsStatus: navigation.requestSheet == nil && cloudflare.sheet == nil)
                 Divider()
                 switch navigation.section {
                 case .history:
                     HistoryView(controller: controller, feedback: historyStatus)
                 case .requests:
-                    FileRequestsView(uploads: controller, requests: requests, cloudflare: cloudflare) {
+                    FileRequestsView(uploads: controller, requests: requests, cloudflare: cloudflare, sheet: Binding(
+                        get: { navigation.requestSheet }, set: { navigation.requestSheet = $0 }
+                    )) {
                         navigation.section = .connection
-                        cloudflare.start()
+                        cloudflare.openSetup()
                     }
                 case .connection:
                     ScrollView { ConnectionSettings(controller: controller, flow: cloudflare).padding(20) }

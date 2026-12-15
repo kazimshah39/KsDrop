@@ -77,19 +77,20 @@ final class WorkspaceStatusSlot {
 struct WorkspaceSectionHeader: View {
     let status: WorkspaceStatus?
     let section: WorkspaceWindow.Section
+    var showsStatus = true
 
     var body: some View {
         Group {
-            if let status {
+            if showsStatus, let status {
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .firstTextBaseline, spacing: 16) {
                         title.fixedSize()
                         Spacer(minLength: 0)
-                        message(status).fixedSize()
+                        WorkspaceStatusMessage(status: status).fixedSize()
                     }
                     VStack(alignment: .leading, spacing: 6) {
                         title
-                        message(status)
+                        WorkspaceStatusMessage(status: status)
                     }
                 }
             } else {
@@ -101,7 +102,7 @@ struct WorkspaceSectionHeader: View {
         .padding(.top, 16)
         .padding(.bottom, 10)
         .onChange(of: Announcement(section: section, status: status)) { old, new in
-            guard old.section == new.section, let result = new.status, result.kind != .progress else { return }
+            guard showsStatus, old.section == new.section, let result = new.status, result.kind != .progress else { return }
             AccessibilityNotification.Announcement(result.accessibilityText).post()
         }
     }
@@ -111,13 +112,31 @@ struct WorkspaceSectionHeader: View {
             .accessibilityAddTraits(.isHeader)
     }
 
-    private func message(_ status: WorkspaceStatus) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            icon(for: status.kind).frame(width: 17).accessibilityHidden(true)
-            Text(status.text)
-                .font(.callout)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityLabel(status.accessibilityText)
+    private struct Announcement: Equatable {
+        let section: WorkspaceWindow.Section
+        let status: WorkspaceStatus?
+    }
+}
+
+struct WorkspaceStatusMessage: View {
+    let status: WorkspaceStatus?
+    var announcesResults = false
+
+    var body: some View {
+        Group {
+            if let status {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    icon(for: status.kind).frame(width: 17).accessibilityHidden(true)
+                    Text(status.text)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel(status.accessibilityText)
+                }
+            }
+        }
+        .onChange(of: status) { _, result in
+            guard announcesResults, let result, result.kind != .progress else { return }
+            AccessibilityNotification.Announcement(result.accessibilityText).post()
         }
     }
 
@@ -130,8 +149,4 @@ struct WorkspaceSectionHeader: View {
         }
     }
 
-    private struct Announcement: Equatable {
-        let section: WorkspaceWindow.Section
-        let status: WorkspaceStatus?
-    }
 }

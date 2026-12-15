@@ -433,7 +433,9 @@ final class UploadOnlyTests: XCTestCase {
         let suite = "KsDropTests-routing-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let workspace = WorkspaceWindow(controller: model, defaults: defaults)
+        let journalURL = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let requests = FileRequestController(defaults: defaults, journalURL: journalURL, loadIntakes: { [:] })
+        let workspace = WorkspaceWindow(controller: model, requests: requests, defaults: defaults)
         let window = workspace.windowForPresentation(.history)
         XCTAssertEqual(window.title, "KsDrop")
         XCTAssertTrue(window.styleMask.contains(.resizable))
@@ -450,8 +452,14 @@ final class UploadOnlyTests: XCTestCase {
             XCTAssertTrue(window.contentViewController === host)
             host.view.layoutSubtreeIfNeeded()
         }
+        _ = workspace.windowForPresentation(.requests)
+        workspace.navigation.requestSheet = .newRequest
+        XCTAssertTrue(window === workspace.windowForPresentation(.connection))
+        XCTAssertEqual(workspace.navigation.section, .requests, "External navigation must not dismiss the request sheet.")
+        XCTAssertEqual(workspace.navigation.requestSheet, .newRequest)
         window.close()
         XCTAssertNil(window.contentViewController)
+        XCTAssertNil(workspace.navigation.requestSheet)
         XCTAssertTrue(window === workspace.windowForPresentation(.connection))
         XCTAssertEqual(workspace.navigation.section, .connection)
         XCTAssertNotNil(window.contentViewController)
@@ -925,6 +933,30 @@ final class FileRequestSetupTransportTests: XCTestCase {
         }
     }
 
+    func testAgentHelperUsesSelectedPublicAddressAndNeverOverwrites() async throws {
+        let account = String(repeating: "a", count: 32)
+        let host = "pub-0123456789abcdef0123456789abcdef.r2.dev"
+        let sharing = try R2Connection(accountID: account, bucket: "public-fixture", domain: host, accessKeyID: "example")
+        let helper = FileRequestAgent(data: Data("hello\n".utf8))
+        for (head, document, status, succeeds) in [(404, "hello\n", 200, true), (200, "other bytes", 200, false), (404, "other bytes", 412, false)] {
+            let transport = PinnedR2Transport(page: .init(head: head, document: document, putStatus: status,
+                                                          mime: "application/octet-stream", host: host))
+            let session = transport.makeSession()
+            defer { transport.close(session) }
+            let uploader = R2Uploader(.init(connection: sharing, secret: "fixture"), session: session, controlClient: transport)
+            do {
+                let url = try await uploader.ensureRequestAgent(helper)
+                XCTAssertTrue(succeeds)
+                XCTAssertEqual(url.absoluteString, "https://\(host)/\(FileRequestAgent.key)")
+            } catch is R2Uploader.InvalidRequestPage { XCTAssertFalse(succeeds) }
+            let calls = transport.takeRequests()
+            XCTAssertEqual(calls.map(\.operation), head == 200 ? ["HEAD", "GET"] : status == 412 ? ["HEAD", "PUT", "HEAD", "GET"] : ["HEAD", "PUT", "GET"])
+            XCTAssertEqual(calls.last?.host, host)
+            XCTAssertTrue(calls.allSatisfy { $0.path.hasSuffix("/\(FileRequestAgent.key)") })
+            if head == 404 { XCTAssertEqual(calls.first { $0.operation == "PUT" }?.precondition, "*") }
+        }
+    }
+
     func testPrivateIntakeMustDenyUnsignedS3AndManagedReads() async throws {
         let origin = await "https://files.example.com"
         let config = try R2Connection(accountID: String(repeating: "a", count: 32), bucket: "fixture-bucket",
@@ -982,6 +1014,8 @@ private final class PinnedR2Transport: AWSHTTPClient, Sendable {
         let head: Int
         let document: String
         let putStatus: Int
+        var mime = "text/html; charset=utf-8"
+        var host = "files.example.com"
     }
 
     private let setup: SetupFixture?
@@ -1074,8 +1108,8 @@ private final class PinnedR2Transport: AWSHTTPClient, Sendable {
                     return ($0.requests.count == 1 ? page.head : 200, [:], nil)
                 case ("PUT", let host) where host?.hasSuffix(".r2.cloudflarestorage.com") == true:
                     return (request.precondition == "*" ? page.putStatus : 403, [:], nil)
-                case ("GET", "files.example.com"):
-                    return (200, ["Content-Type": "text/html; charset=utf-8"], page.document)
+                case ("GET", page.host):
+                    return (200, ["Content-Type": page.mime], page.document)
                 default: return (500, [:], nil)
                 }
             }

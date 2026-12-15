@@ -46,6 +46,15 @@ jobs:
       - name: Check app and extension binaries
         run: bash scripts/release.sh --check-build build/ci/Build/Products/Debug/KsDrop.app
 
+  request-senders:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Check browser and agent senders
+        run: |
+          node scripts/build-agent-runner.mjs --check
+          KSDROP_TEST_REQUIRE_PYTHON=1 node --test request-page/test/*.test.mjs
+
   gitleaks:
     runs-on: ubuntu-latest
     steps:

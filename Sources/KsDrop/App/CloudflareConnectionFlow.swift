@@ -4,6 +4,17 @@ import Observation
 @MainActor @Observable
 final class CloudflareConnectionFlow {
     enum Purpose { case sharing, requests, requestPage, retention }
+    enum Sheet: Identifiable {
+        case setup, retention(R2RetentionTarget)
+        var id: String {
+            switch self {
+            case .setup: "setup"
+            case .retention(let target): "retention/\(target.summaryKey)"
+            }
+        }
+    }
+    private(set) var sheet: Sheet?
+    private(set) var committing = false
     let connectionStatus = WorkspaceStatusSlot()
     private var statusSlot: WorkspaceStatusSlot {
         purpose == .requests || purpose == .requestPage ? requests.feedback : connectionStatus
@@ -49,7 +60,7 @@ final class CloudflareConnectionFlow {
     var hasCloudflareSignIn: Bool { session.hasSignIn }
 
     func forgetCloudflareSignIn() {
-        guard !busy, !choosing, !editingRetention else { return }
+        guard sheet == nil, !busy, !choosing, !editingRetention else { return }
         purpose = .sharing
         do {
             try session.forget()
@@ -67,11 +78,35 @@ final class CloudflareConnectionFlow {
 
     var choosing: Bool { choosingSharingBucket || !accounts.isEmpty || !buckets.isEmpty || !domains.isEmpty || managedHost != nil }
 
-    func start(_ purpose: Purpose = .sharing) {
-        guard !busy, !choosing, !editingRetention, !uploads.isBusy, !requests.isCreating else { return }
+    func openSetup() {
+        guard canOpenSheet else { return }
+        sheet = .setup
+    }
+
+    func openRetentionEditor(_ target: R2RetentionTarget) {
+        guard canOpenSheet, target == currentTarget(for: target) else { return }
+        sheet = .retention(target)
+    }
+
+    var canOpenSheet: Bool {
+        sheet == nil && !busy && !choosing && !uploads.isBusy && !requests.isCreating && requests.working == nil
+    }
+
+    func closeSheet() {
+        guard sheet != nil, !committing else { return }
+        sheet = nil
+        cancel()
+    }
+
+    func start(_ purpose: Purpose) {
+        guard !busy, !choosing, !editingRetention, !uploads.isBusy, !requests.isCreating, requests.working == nil else { return }
+        switch purpose {
+        case .sharing: guard case .setup = sheet else { return }
+        case .requests: guard sheet == nil, uploads.connection != nil else { return }
+        case .requestPage, .retention: return
+        }
         self.purpose = purpose
         let connected = uploads.connection
-        if purpose == .requests && connected == nil { return }
         run("Finding Cloudflare accounts…") {
             let setup = self.managementSetup()
             self.setup = setup
@@ -104,8 +139,15 @@ final class CloudflareConnectionFlow {
         retentionSummaries[target]
     }
 
-    func openRetention(_ target: R2RetentionTarget, editing: Bool = true) {
-        guard !busy, !choosing, !uploads.isBusy, !requests.isCreating, target == currentTarget(for: target) else { return }
+    func openRetention(_ target: R2RetentionTarget, editing: Bool) {
+        guard !busy, !choosing, !uploads.isBusy, !requests.isCreating, requests.working == nil else { return }
+        if editing {
+            guard case .retention(let reviewedTarget) = sheet, reviewedTarget == target else { return }
+        } else if sheet != nil { return }
+        guard target == currentTarget(for: target) else {
+            connectionStatus.show(.error, "The connected bucket changed. Open Retention again.")
+            return
+        }
         clearSelection()
         purpose = .retention
         run("Reading retention rules…") {
@@ -114,14 +156,17 @@ final class CloudflareConnectionFlow {
             try Task.checkCancellation()
             guard target == self.currentTarget(for: target) else { throw SetupIssue("The connected bucket changed. Open Retention again.") }
             self.retentionSummaries[target] = .init(policy: policy)
-            if policy.endangersRequestLinks, let connection = self.uploads.connection {
-                try self.requests.invalidateSenderPage(for: connection)
+            if let connection = self.uploads.connection {
+                if policy.endangersRequestLinks { try self.requests.invalidateSenderPage(for: connection) }
+                else if policy.deletesRequestAgent { try self.requests.invalidateAgent(for: connection) }
             }
             if editing {
                 self.setup = setup
                 self.retentionReview = .init(target: target, policy: policy)
             } else if policy.endangersRequestLinks {
                 self.result(.warning, "Rules checked. A deletion rule can break File Request links.")
+            } else if policy.deletesRequestAgent {
+                self.result(.warning, "Rules checked. A deletion rule covers the File Requests agent helper.")
             } else {
                 self.result(.success, "Retention rules checked for \(target.bucket).")
             }
@@ -136,7 +181,7 @@ final class CloudflareConnectionFlow {
             connectionStatus.show(.error, "The connected bucket changed. Open Retention again.")
             return
         }
-        run("Saving retention…") {
+        run("Saving retention…", committing: true) {
             // A lost write response or an outside edit can make the earlier snapshot stale.
             self.retentionSummaries[review.target] = nil
             if !review.target.isPrivate, selection != .none, let connection = self.uploads.connection {
@@ -145,8 +190,9 @@ final class CloudflareConnectionFlow {
             }
             let saved = try await setup.setRetention(selection, for: review.target, reviewed: review.policy)
             self.retentionSummaries[review.target] = .init(policy: saved)
-            if saved.endangersRequestLinks, let connection = self.uploads.connection {
-                try self.requests.invalidateSenderPage(for: connection)
+            if let connection = self.uploads.connection {
+                if saved.endangersRequestLinks { try self.requests.invalidateSenderPage(for: connection) }
+                else if saved.deletesRequestAgent { try self.requests.invalidateAgent(for: connection) }
             }
             self.clearSelection()
             if saved.endangersRequestLinks {
@@ -156,12 +202,8 @@ final class CloudflareConnectionFlow {
             } else {
                 self.result(.success, selection == .none ? "KsDrop rule removed. Other rules were kept." : "Retention saved for \(review.target.bucket).")
             }
+            self.sheet = nil
         }
-    }
-
-    func closeRetention() {
-        guard purpose == .retention else { return }
-        cancel()
     }
 
     private func currentTarget(for target: R2RetentionTarget) -> R2RetentionTarget? {
@@ -186,7 +228,7 @@ final class CloudflareConnectionFlow {
 
     func createPublicBucket() {
         guard purpose == .sharing, choosingSharingBucket, let account, let setup else { return }
-        run("Setting up the public bucket…") {
+        run("Setting up the public bucket…", committing: true) {
             try self.uploads.beginConnectionSetup()
             defer { self.uploads.endConnectionSetup() }
             try await setup.provisionManagedSharing(account: account, existing: R2Keychain.load()) { [uploads = self.uploads] saved in
@@ -194,18 +236,19 @@ final class CloudflareConnectionFlow {
             }
             self.clearSelection()
             self.result(.success, "Public bucket connected.")
+            self.sheet = nil
         }
     }
 
     func choose(_ bucket: CloudflareSetup.Bucket) {
-        guard let setup, let account else { return }
-        run("Finding public domains…") { try await self.loadDomains(bucket, account: account, using: setup) }
+        guard purpose == .sharing, let setup, let account, buckets.contains(where: { $0.name == bucket.name }) else { return }
+        run("Checking active public addresses…") { try await self.loadDomains(bucket, account: account, using: setup) }
     }
 
     func connectSharing(host: String) {
         guard purpose == .sharing, let setup, let account, let bucket,
               host == managedHost || domains.contains(where: { $0.id == host }) else { return }
-        run("Checking public uploads…") {
+        run("Checking public uploads…", committing: true) {
             try self.uploads.beginConnectionSetup()
             defer { self.uploads.endConnectionSetup() }
             try await setup.provisionSharing(account: account, bucket: bucket, host: host, existing: R2Keychain.load()) { [uploads = self.uploads] saved in
@@ -213,6 +256,7 @@ final class CloudflareConnectionFlow {
             }
             self.clearSelection()
             self.result(.success, "Public bucket connected.")
+            self.sheet = nil
         }
     }
 
@@ -224,47 +268,70 @@ final class CloudflareConnectionFlow {
             throw SetupIssue("Connect a public bucket address first.")
         }
         let intake = requests.privateIntake(for: connected)
-        try await checkRequestPageRetention(connected, using: setup)
+        let retention = try await checkRequestPageRetention(connected, using: setup)
         progress("Checking private storage…")
         try requests.pausePrivateIntake(for: connected)
         try await setup.provisionPrivateIntake(account: account, existing: intake?.storage, origin: origin) { saved in
             self.progress("Checking the shared upload page…")
-            let page = try await R2Uploader(sharing).ensureRequestPage(RequestPage(intake: saved.connection))
+            let uploader = R2Uploader(sharing)
+            let page = try await uploader.ensureRequestPage(RequestPage(intake: saved.connection))
+            let agent = try await self.verifyRequestAgent(using: uploader, retention: retention)
             try Task.checkCancellation()
             guard self.uploads.connection == connected else { throw SetupIssue("The public bucket changed. Try again.") }
-            try self.requests.installPrivateIntake(saved, for: connected, page: page.url)
+            try self.requests.installPrivateIntake(saved, for: connected, page: page.url, agentChecksum: agent.checksum)
         }
         clearSelection()
-        result(.success, "File Requests is ready.")
+        if requests.agentAvailable(for: connected) { result(.success, "File Requests is ready.") }
+        else { result(.warning, "The upload page is ready. Use Check & Repair in Request settings to check the agent helper.") }
     }
 
     func checkAndRepairRequestPage(_ connected: R2Connection) {
-        guard !busy, !choosing, !editingRetention, !uploads.isBusy, !requests.isCreating,
+        guard sheet == nil, !busy, !choosing, !editingRetention, !uploads.isBusy, !requests.isCreating,
               uploads.connection == connected, let intake = requests.repairableIntake(for: connected) else { return }
         purpose = .requestPage
         run("Checking retention…") {
             guard let sharing = try R2Keychain.load(), sharing.connection == connected else {
                 throw SetupIssue("The public R2 connection changed. Try again.")
             }
-            try await self.checkRequestPageRetention(connected, using: self.managementSetup())
+            let retention = try await self.checkRequestPageRetention(connected, using: self.managementSetup())
+            try self.requests.invalidateAgent(for: connected)
             self.progress("Checking upload page…")
-            let result: (url: URL, status: R2Uploader.RequestPageStatus)
+            let uploader = R2Uploader(sharing)
+            let page: (url: URL, status: R2Uploader.RequestPageStatus)
             do {
-                result = try await R2Uploader(sharing).ensureRequestPage(RequestPage(intake: intake.storage.connection))
+                page = try await uploader.ensureRequestPage(RequestPage(intake: intake.storage.connection))
             } catch let issue as R2Uploader.InvalidRequestPage {
                 try self.requests.invalidateSenderPage(for: connected)
                 throw issue
             }
+            let agent = try await self.verifyRequestAgent(using: uploader, retention: retention)
             try Task.checkCancellation()
             guard self.uploads.connection == connected else { throw SetupIssue("The public bucket changed. Try again.") }
-            if intake.senderPage != result.url {
-                try self.requests.installPrivateIntake(intake.storage, for: connected, page: result.url)
+            try self.requests.installPrivateIntake(intake.storage, for: connected, page: page.url, agentChecksum: agent.checksum)
+            if let warning = agent.warning { self.result(.warning, "Upload page is working. \(warning)") }
+            else {
+                self.result(.success, page.status == .working ? "Upload page and agent command are ready." : "Upload page restored. Unexpired links work if their request records are still in R2.")
             }
-            self.result(.success, result.status == .working ? "Upload page is working." : "Upload page restored. Unexpired links work if their request records are still in R2.")
         }
     }
 
-    private func checkRequestPageRetention(_ connected: R2Connection, using setup: CloudflareSetup) async throws {
+    private func verifyRequestAgent(using uploader: R2Uploader, retention: R2RetentionPolicy) async throws -> (checksum: String?, warning: String?) {
+        guard !retention.deletesRequestAgent else {
+            return (nil, "A bucket deletion rule covers the agent helper. Review it in Cloudflare to enable the command.")
+        }
+        guard let agent = FileRequestAgent.bundled else { return (nil, "The agent helper is missing from this build.") }
+        progress("Checking the agent helper…")
+        do {
+            _ = try await uploader.ensureRequestAgent(agent)
+            return (agent.checksum, nil)
+        } catch {
+            if Task.isCancelled || R2Issue.isCancellation(error) { throw CancellationError() }
+            if let issue = error as? R2Uploader.InvalidRequestPage { return (nil, issue.localizedDescription) }
+            return (nil, "Couldn’t verify the agent helper. Check the bucket connection and run Check & Repair.")
+        }
+    }
+
+    private func checkRequestPageRetention(_ connected: R2Connection, using setup: CloudflareSetup) async throws -> R2RetentionPolicy {
         progress("Checking retention…")
         let target = R2RetentionTarget(public: connected)
         let retention = try await setup.retention(for: target)
@@ -275,6 +342,7 @@ final class CloudflareConnectionFlow {
             try requests.invalidateSenderPage(for: connected)
             throw RequestPageRetentionWarning()
         }
+        return retention
     }
 
     func cancel() {
@@ -307,10 +375,7 @@ final class CloudflareConnectionFlow {
         let domains = attached.filter(\.canVerify)
         let host = managed.publicHost
         guard !domains.isEmpty || host != nil else {
-            if attached.contains(where: \.enabled) {
-                throw SetupIssue("Cloudflare hasn’t activated the custom domain yet. Check its status in R2, then try again.")
-            }
-            throw SetupIssue("This bucket has no public address. In R2 Settings, enable the Public Development URL or connect a custom domain.")
+            throw SetupIssue("This bucket has no active public address. In Cloudflare R2 Settings, enable the Public Development URL or set up a custom domain, then try again.")
         }
         self.bucket = bucket
         buckets = []
@@ -325,17 +390,19 @@ final class CloudflareConnectionFlow {
         if let operationID { statusSlot.update(operationID, kind, text) }
     }
 
-    private func run(_ status: String, _ action: @escaping @MainActor () async throws -> Void) {
+    private func run(_ status: String, committing: Bool = false, _ action: @escaping @MainActor () async throws -> Void) {
         guard work == nil, !uploads.isBusy else { return }
         let slot = statusSlot
         let id = slot.show(.progress, status)
         operationID = id
+        self.committing = committing
         busy = true
         work = Task { [weak self] in
             guard let self else { return }
             defer {
                 slot.finishProgress(id)
                 operationID = nil
+                self.committing = false
                 busy = false
                 work = nil
             }

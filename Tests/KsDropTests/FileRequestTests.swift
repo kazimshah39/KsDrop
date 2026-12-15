@@ -90,7 +90,7 @@ final class FileRequestTests: XCTestCase {
         }
     }
 
-    @MainActor func testRequestGroupsMoveExpiredLinksButKeepDownloadableFiles() throws {
+    @MainActor func testRequestGroupsMoveAllExpiredLinksOutOfTheActiveList() throws {
         let now = Date(timeIntervalSince1970: 1_796_792_000)
         func entry(created: Date) throws -> FileRequestJournal.Entry {
             .init(request: try FileRequest(title: "", duration: 900, megabytes: 25, now: created),
@@ -98,23 +98,16 @@ final class FileRequestTests: XCTestCase {
         }
         let fresh = try entry(created: now.addingTimeInterval(-30))
         let deadline = try entry(created: now.addingTimeInterval(-900))
-        let downloaded = try entry(created: now.addingTimeInterval(-920))
         let old = try entry(created: now.addingTimeInterval(-980))
-        let entries = [fresh, deadline, downloaded, old]
-        let file = ReceivedRequestFile(filename: "Receipt.txt", bytes: 20, etag: "fixture")
-        var statuses: [UUID: FileRequestController.Status] = [deadline.id: .waiting, downloaded.id: .received([1: file], blocked: 0)]
-        let before = FileRequestController.RequestGroups(entries: entries, statuses: statuses, now: now.addingTimeInterval(-0.01))
-        XCTAssertEqual(before.recent.map(\.id), [fresh.id, deadline.id, downloaded.id])
+        let entries = [fresh, deadline, old]
+        let before = FileRequestController.RequestGroups(entries: entries, now: now.addingTimeInterval(-0.01))
+        XCTAssertEqual(before.active.map(\.id), [fresh.id, deadline.id])
         XCTAssertEqual(before.expired.map(\.id), [old.id])
-        let atDeadline = FileRequestController.RequestGroups(entries: entries, statuses: statuses, now: now)
-        XCTAssertEqual(atDeadline.recent.map(\.id), [fresh.id, downloaded.id])
+        let atDeadline = FileRequestController.RequestGroups(entries: entries, now: now)
+        XCTAssertEqual(atDeadline.active.map(\.id), [fresh.id])
         XCTAssertEqual(atDeadline.expired.map(\.id), [deadline.id, old.id])
         XCTAssertEqual(deadline.request.expiryDate, now)
         XCTAssertEqual(deadline.request.creationDate, now.addingTimeInterval(-900))
-        statuses[old.id] = .received([1: file], blocked: 0)
-        let afterRefresh = FileRequestController.RequestGroups(entries: entries, statuses: statuses, now: now)
-        XCTAssertEqual(afterRefresh.recent.map(\.id), [fresh.id, downloaded.id, old.id])
-        XCTAssertEqual(afterRefresh.expired.map(\.id), [deadline.id])
     }
 
     func testFilenameMetadataIsDecodedAndCannotNameADifferentPath() {
@@ -186,10 +179,33 @@ final class FileRequestTests: XCTestCase {
         XCTAssertEqual(permissions?.intValue, 0o600)
         XCTAssertFalse(persisted.contains("X-Amz"))
         XCTAssertFalse(persisted.contains(saved.secret))
-        model.copyLink(entry, connection: saved.connection, commandSlot: 5)
+        let agent = try XCTUnwrap(FileRequestAgent.bundled)
+        XCTAssertFalse(model.agentAvailable(for: saved.connection))
+        model.copyLink(entry, connection: saved.connection, asAgentCommand: true)
+        XCTAssertEqual(copies.count, 1)
+        let storage = try XCTUnwrap(model.privateIntake(for: saved.connection)?.storage)
+        try model.installPrivateIntake(storage, for: saved.connection, page: page, agentChecksum: agent.checksum)
+        XCTAssertTrue(model.agentAvailable(for: saved.connection))
+        model.copyLink(entry, connection: saved.connection, asAgentCommand: true)
         let command = try XCTUnwrap(copies.last)
-        XCTAssertTrue(command.contains("If-None-Match: *"))
-        XCTAssertTrue(command.contains(try entry.request.key(for: 5)))
+        let requestLink = try XCTUnwrap(entry.pageURL)
+        for host in ["files.example.com", "pub-0123456789abcdef0123456789abcdef.r2.dev"] {
+            let origin = "https://\(host)"
+            let requestURL = try XCTUnwrap(URL(string: origin + "/r#" + (requestLink.fragment ?? "")))
+            let emitted = agent.command(link: requestURL)
+            XCTAssertTrue(emitted.contains("u='\(requestURL.absoluteString)'"))
+            XCTAssertEqual(emitted.components(separatedBy: origin).count, 2)
+        }
+        XCTAssertEqual(command, agent.command(link: requestLink))
+        XCTAssertTrue(command.hasPrefix("# Add each file's full path"))
+        XCTAssertTrue(command.hasSuffix("\nks_send"))
+        XCTAssertTrue(command.contains("${u%/r#*}/\(FileRequestAgent.key)"))
+        XCTAssertTrue(command.contains(agent.checksum))
+        XCTAssertFalse(command.contains("file-to-send.pdf"))
+        XCTAssertFalse(command.contains("X-Amz-"))
+        try model.invalidateAgent(for: saved.connection)
+        XCTAssertFalse(model.agentAvailable(for: saved.connection))
+        XCTAssertTrue(model.canCopyPage(entry, for: saved.connection))
         model.copyLink(entry, connection: saved.connection)
         XCTAssertEqual(copies.first, copies.last)
     }
